@@ -45,6 +45,7 @@ try {
 	const google = after.providers.find((p) => p.name === "google");
 	check("google now appears in the picker with models", !!google && google.models.length > 0, `models=${google?.models?.length}`);
 	check("google models use the OpenAI-compatible endpoint (no real GenAI SDK)", google.models.every((m) => m.api === "openai-completions" && m.baseUrl === "https://generativelanguage.googleapis.com/v1beta/openai"));
+	check("google models omit the unsupported `store` field", google.models.every((m) => m.compat?.supportsStore === false));
 	check("provider credentials are still not serialized to clients", !JSON.stringify(after).includes("AIza-test-key-123"));
 	const postKey = await post("/api/pi/key", { provider: "google" });
 	check("POST /api/pi/key resolves the new key server-side", postKey.status === 200 && postKey.body?.key === "AIza-test-key-123");

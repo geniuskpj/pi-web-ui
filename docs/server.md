@@ -148,8 +148,11 @@ its model mid-refresh never sees a half-built catalog).
   "https://generativelanguage.googleapis.com/v1beta/openai"`. This is Google's documented OpenAI
   compatibility endpoint (`aistudio.google.com/docs/openai`), so pi-ai's existing OpenAI client handles
   auth/streaming/retries and the intentional CJS `@google/genai` stub is never constructed. An explicit
-  native `api: "google-generative-ai"` and custom `baseUrl` are preserved. Tests: `npm run test:catalog` §B4,
-  `npm run test:pikeys`.
+  native `api: "google-generative-ai"` and custom `baseUrl` are preserved. `compat.supportsStore` is forced
+  **false** because this endpoint rejects pi-ai's optional `store` field with 400 `Unknown name "store"`.
+  Tests: `npm run test:catalog` §B4 + `npm run test:pikeys`; a minimal live `streamSimple()` call with
+  `gemini-3.5-flash-lite` returned `OK` (2026-12-06). Note: Google separately returns 404 for
+  `gemini-2.5-flash` (no longer available to new users) — choose a currently available model instead.
 - **Blocked providers (2026-12-06)**: `PI_WEB_BLOCKED_PROVIDERS` (default `github-copilot`, `none` to disable)
   removes a provider from the catalog entirely — picker AND hub map. github-copilot's `models-store.json`
   cache entry carries model ids that collide with other providers (e.g. `gemini-3.8-flash`,

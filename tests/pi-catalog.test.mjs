@@ -164,6 +164,8 @@ const builtin = (name) => (name === "google" ? [model("gemini-3-pro"), model("ge
 	check("B4 explicit native api/baseUrl is preserved (not overridden)",
 		customGoogle.providers.google.models[0].api === "google-generative-ai" && customGoogle.providers.google.models[0].baseUrl === "https://custom.example/v1beta");
 	check("B4 other providers are untouched by the google rule", both.providers.google.models.every((m) => m.api === "openai-completions") && !both.providers.google.models.some((m) => m.api === "anthropic-messages"));
+	check("B4 Google omits the unsupported `store` request field", both.providers.google.models.every((m) => m.compat?.supportsStore === false));
+	check("B4 explicit native api keeps native compat untouched", customGoogle.providers.google.models[0].compat?.supportsStore !== false);
 }
 
 console.log(`\n[pi-catalog] ${passed} passed, ${failed} failed`);
