@@ -9,3 +9,14 @@ const stub = new Proxy(function stub() {}, {
 	get(t, k) { if (k === Symbol.toPrimitive || k === "toString") return () => "stub"; return stub; },
 });
 module.exports = stub;
+
+// Node's cjs-module-lexer must statically SEE these names, or pi-ai's google provider
+// modules (`import { FinishReason, … } from "@google/genai"`) throw at import time with
+// "Named export 'FinishReason' not found … CommonJS module" (2026-12-06). The values stay
+// the inert stub: the provider is never constructed in this build (OpenAI-compatible
+// only), and if it ever is, the Proxy's construct/apply traps throw the clear message.
+module.exports.GoogleGenAI = stub.GoogleGenAI;
+module.exports.FinishReason = stub.FinishReason;
+module.exports.FunctionCallingConfigMode = stub.FunctionCallingConfigMode;
+module.exports.ThinkingLevel = stub.ThinkingLevel;
+module.exports.ResourceScope = stub.ResourceScope;
