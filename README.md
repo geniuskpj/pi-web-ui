@@ -33,6 +33,25 @@ An OpenAI-compatible endpoint needs no key (it sends `Bearer none`). Real keys g
 From another device (phone, LAN, DDNS): non-loopback peers need the API token, written to
 `data/auth-token.txt` on first boot. The UI asks for it once and stores it locally.
 
+## Stop & logs (Windows)
+
+From another terminal — no console `Ctrl+C` required:
+
+```bash
+npm run stop             # graceful: authenticated HTTP shutdown
+npm run stop -- --force  # only if graceful hangs; verified PID/taskkill fallback
+```
+
+The server writes `<data>/server-<port>.json` after listening and removes it on clean exit.
+`stop.mjs` reads `auth-token.txt`, calls `POST /api/server/shutdown`, and waits for the exact PID.
+The endpoint is loopback-only and requires the token even on localhost. `--force` still tries HTTP
+first; it never guesses a Node process or uses `taskkill /IM node.exe`. It validates the PID record,
+live boot ID, executable, `server.mjs` command line and process creation time before `taskkill /T /F`.
+
+For another port/data dir: `npm run stop -- --port 9188 --data-dir C:/path/to/data`.
+Boot output prints the actual PID, exact stop commands and the daily log path
+(`<data>/logs/server-YYYYMMDD.log`); shutdown logs name every cleanup stage and any timeout.
+
 ## Architecture
 
 ```
@@ -65,7 +84,7 @@ From another device (phone, LAN, DDNS): non-loopback peers need the API token, w
 - Server-side agent loop: a run keeps going when the tab or phone closes, and every attached device sees the same live stream.
 - Streaming render: plain text while streaming, markdown once the message ends; tool rows keyed by `toolCall.id`.
 - Steering: sending mid-run holds the message as a chip (✎ pull back, ✕ cancel) and injects it at the next step boundary.
-- Retry resumes at the failed call; auto-retry covers rate-limit, network and transient 5xx errors (3×3s, configurable).
+- Retry resumes at the failed call; auto-retry covers rate-limit, network and transient 5xx errors (default 5 attempts with 3s→6s→9s→10s→30s waits, bounded jitter, Retry-After + NVIDIA queue-wait support, and dispatch-failure recovery; configurable).
 - Thinking blocks collapse; thinking level is switchable from the composer or Settings.
 - Attachments: workspace text files inlined as fenced blocks; images are sized from their header,
   re-encoded to the *Images* level (resize + webp) and uploaded as binary, so the prompt carries a
@@ -87,7 +106,7 @@ From another device (phone, LAN, DDNS): non-loopback peers need the API token, w
 
 **Models & providers**
 - The picker lists only providers you can run: entries in `.pi/models.json` or keys in `.pi/auth.json`.
-- Models come from the pi-ai catalog, pi's `models-store.json`, your `models.json` and the provider's own `/models` (fetched at boot).
+- Models come from the pi-ai catalog, pi's `models-store.json`, your `models.json` and the provider's own `/models` (boot + periodic refresh). Discoveries accumulate as last-known-good: transient failures or shorter responses do not make models disappear, and stale config responses cannot overwrite newer ones.
 - Keyless OpenAI-compatible endpoints work as-is, so local llama.cpp/vLLM/Ollama servers need no credentials.
 
 **Subagents**
@@ -108,6 +127,7 @@ From another device (phone, LAN, DDNS): non-loopback peers need the API token, w
 | Path | Job |
 |---|---|
 | `server.mjs` | Hono app: auth, REST, static, exec bridge, WS upgrade |
+| `stop.mjs` | graceful HTTP stop + verified Windows process-tree fallback |
 | `agent-hub.mjs` | one Agent per session; events fan out to attached devices |
 | `session-worker.mjs` | JSONL session writes in a worker thread |
 | `terminal-hub.mjs` | shell sessions for the dock (pty tier or pipes) |
@@ -124,6 +144,7 @@ From another device (phone, LAN, DDNS): non-loopback peers need the API token, w
 | `PI_WEB_TOKEN` | auto-generated | gate for `/api/*` + `/ws/*` from non-loopback peers |
 | `PI_WEB_ORIGIN_GATE` | `auto` | host allowlist strictness: `auto` · `strict` · `off` |
 | `PI_WEB_DEBUG` | off | verbose server logging |
+| `PI_WEB_SHUTDOWN_TIMEOUT_MS` | `15000` | whole-shutdown watchdog (1–120s) |
 
 Full table: [`docs/architecture.md`](docs/architecture.md) §Environment.
 

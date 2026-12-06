@@ -147,7 +147,10 @@ its model mid-refresh never sees a half-built catalog).
   ones). Provider `baseUrl` is pushed down onto models that lack one (pi does the same).
 - **`models.json` is parsed TOLERANTLY** (`readJsonTolerant`): `//` + `/* */` comments and trailing
   commas are stripped before a second parse attempt (a real hand-edited file had both; a hard failure
-  would take the whole catalog down). A warning names the file.
+  would take the whole catalog down). A warning names the file, but is emitted **once per changed
+  invalid version**, not on every `/api/pi/config` request or 30-minute discovery refresh. Hard parse
+  errors are deduped the same way; a successful strict JSON parse rearms diagnostics for a later
+  regression (`tests/tolerant-json-log.test.mjs`).
 - **Credentials**: `auth.json` > `models.json` `apiKey` (literal, or `$NAME`/`${NAME}` env
   interpolation) > keyless placeholder. `apiKey: "none"` / `""` / `"null"` / an **absent** key on a
   models.json provider = *this endpoint needs no credential*: `resolvedKeys()` returns the placeholder
@@ -168,10 +171,15 @@ its model mid-refresh never sees a half-built catalog).
   provider's `api`/`baseUrl` (template = the first existing model, headers included) with `reasoning: false`
   and `discovered: true`. Discovered ids are kept in a module-level map, so a `refreshModelsStore()` (every
   `/api/pi/config`) re-applies them instead of dropping them, and both the picker and the hub see them.
-  `/api/pi/config` reports `discovery: [{provider, found, added, at, error}]`; the picker labels the group
-  `· +N from provider` and each new row `new`. Live: nvidia's `/v1/models` = 85 ids in ~360 ms → +84 models
-  next to the user's curated ones. `maxAdd: 300` bounds a hostile/absurd list; a dead endpoint only sets
-  `error` (never blocks boot). Tests: `npm run test:provmodels`.
+  `updateDiscoveredModels()` keeps a CUMULATIVE last-known-good set: successful lists union old + new ids;
+  HTTP errors/timeouts/empty lists preserve the prior ids with `stale:true` instead of erasing them. A baseUrl
+  or credential change starts a fresh set, preventing cross-account leakage. Boot/timer runs cannot overlap.
+  `/api/pi/config` reports `{provider,found,live,added,at,checkedAt,stale,error}` (`found` = cumulative known,
+  `live` = latest response, `at` = last good, `checkedAt` = last attempt) and never includes the source key.
+  The refresh interval defaults to 30 min (`PI_WEB_MODEL_DISCOVERY_MS` overrides it for tests/custom setups).
+  The picker labels the group `· +N from provider` and each new row `new`; `maxAdd: 300` bounds each catalog
+  merge. Tests: `npm run test:provmodels` (pure update/merge rules) and `npm run test:discovery` (real server
+  loop through full → 500 → shorter → empty responses).
 
 ## System-prompt resolution (`/api/pi/system`)
 
@@ -411,15 +419,18 @@ never duplicated. `dropped === 0` → `{ok:false, reason:"nothing to retry…"}`
 healthy turn); guarded by promptLock + idle/not-compacting. Versions are untouched, so an ✎ edit
 whose resubmit failed keeps its parked delta (`data/sessions/<id>.versions.jsonl`). WS
 `{type:"retry"}` → ack `{type:"retried"}` (the run streams as normal agent events, like prompt).
-`hub.setAutoRetry({enabled, attempts=3, delayMs=3000})` — the client pushes its setting
-(`localStorage pi.autoRetry`, default ON) on every attach. `_maybeScheduleAutoRetry()` runs from
-the `agent_end` handler when `_isRetryableError(msg)` matches transient failures only
-(429/rate-limit/quota/overloaded, 5xx, ECONNRESET/ETIMEDOUT/"fetch failed"/socket hang up/…) and
-NOT auth (401/403/invalid key) or context overflow; `entry.retryAttempts` caps the chain and is
-reset by success or any user action (prompt/steer/abort/edit/retry), so it only ever retries the
-same failing turn. Runtime preview (`entry.retryNote`) carries "retrying (n/N)…" / "auto-retry gave
-up after N attempt(s)". Timers are cleared in `abort()`, `discard()`, `shutdown()`, `prompt()`,
-`editCommit()` and on an explicit manual retry.
+`hub.setAutoRetry({enabled, attempts=5, delayMs=3000, maxDelayMs=30000})` — the client pushes
+its setting (`localStorage pi.autoRetry`, default ON) on every attach. `_maybeScheduleAutoRetry()`
+runs from `agent_end` when `_isRetryableError(msg)` matches transient failures only
+(429/rate-limit/quota/overloaded, 5xx, ECONNRESET/ETIMEDOUT/"fetch failed"/socket hang up/…), NOT
+auth/context overflow. Default waits are **3s, 6s, 9s, 10s, 30s** (later attempts repeat 30s);
+custom base delays use exponential backoff. Jitter is 10–20% capped at 5s, and Retry-After wins up
+to 5 minutes. NVIDIA `max_wait_ms current=X limit=Y` is also treated as a provider wait (15s in the
+Kimi K3.1 router example), even if the outer message omits a numeric 503. A dispatch `{ok:false}` or
+throw no longer kills the chain silently: it is logged and the next attempt is scheduled (stale chains
+after user actions are ignored). `entry.retryAttempts` caps the chain and resets on success/user action;
+runtime carries the actual countdown. Timers are cleared by abort/discard/shutdown/prompt/edit/manual
+retry. Tests: `tests/retry.test.mjs` (66 checks: exact Kimi overload messages, queue timing, dispatch recovery).
 
 
 Agent per session (**the DEFAULT chat path since 2026-10-21**); `getApiKey` reads `.pi/auth.json`
@@ -635,35 +646,49 @@ Covered by `tests/peer-roles.test.mjs` (33), `tests/peer-lifecycle.test.mjs` (42
 `tests/peer-supervisor.test.mjs` (32), `tests/subagent.test.mjs` (45) and
 `tests/subagent-server.e2e.mjs` (17).
 
-## Logging + graceful shutdown (2026-10-21)
+## Logging + graceful shutdown / stop CLI (2026-11-22)
 
 **Tee logger** (top of server.mjs): `console.log/warn/error` are wrapped — the original prints to
 stdout AND a line lands in `<data>/logs/server-YYYYMMDD.log` (PI_WEB_LOG_DIR overrides) as
 `<ISO ts> [info|warn|error] <formatted args>` (util.inspect depth 4, continuation lines indented).
 The fd is opened once and reopened on day rollover; writes are SYNCHRONOUS (low volume — WS/LLM
 streams never go through console) so the shutdown sequence is on disk even if exit follows.
-`logBootMarker()` appends a `===== pi-web boot <bootId> · pid · node · port · build · dir =====`
-banner. The session worker's console is NOT patched (separate thread, negligible output).
+`logBootMarker()` appends the boot identity. Console boot output ALSO prints the live PID, exact
+`npm run stop` / `--force` commands and concrete daily log path. The session worker's console is NOT
+patched (separate thread, negligible output).
 
-**Graceful shutdown** (`shutdown(reason)` at the bottom): SIGINT/SIGTERM/SIGBREAK handlers + the
-opt-in `PI_WEB_EXIT_ON_STDIN_CLOSE=1` stdin-end trigger (Windows: cross-process signals cannot run
-handlers — TerminateProcess — so the test drives the pipe trigger). Sequence, each step logged:
+**Non-Ctrl+C controls:** after the listener starts, server.mjs atomically publishes
+`<data>/server-<port>.json` (`kind`, `version`, `pid`, `port`, `bootId`, `startedAt`, `execPath`,
+`script`, `cwd`) through `lib/server-info.mjs`. `npm run stop` invokes `stop.mjs`, which reads the
+same data-dir token and calls `POST /api/server/shutdown`. That endpoint is **loopback + local-Host
+only**, validates any browser Origin even under `PI_WEB_ORIGIN_GATE=off`, and always requires
+`x-pi-web-token` (localhost is NOT exempt; HTTP query tokens remain invalid). Its complete `202`
+response carries `{accepted,pid,bootId}`; shutdown is scheduled from the ServerResponse `finish`/
+`close` event, so `closeAllConnections()` cannot destroy the response before it flushes.
 
-1. `[shutdown] <reason> received` — stop accepting work: `httpServer.close()` +
-   `closeAllConnections()` (keep-alive, SSE and both WS sets die here).
-2. `terminalHub.closeAll()` — clears the TTL sweeper, `destroySession()`s every terminal session
-   (gen-guard + kill-tree → no orphaned `bash.exe`/`script.exe`), closes the hub WSS; logs the count
-   of LIVE shells killed.
-3. `agentHub.shutdown()` — aborts every streaming agent (clean `agent_end`/stopReason "aborted"),
-   clears preview timers, and immediate-persists EVERY hub session (empty ones are skipped by
-   `_writeSession`).
-4. drain: wait (≤5s) for `storePending` (in-flight worker-store ops) to hit 0, then
-   `sessionWorker.terminate()`.
-5. `[shutdown] complete in <ms>ms — bye` → `process.exit(0)`. A second signal force-exits(1).
+`npm run stop -- --force` tries graceful HTTP first. Only after failure/timeout does it verify the
+per-port record and LIVE Windows process (node executable, `server.mjs` command line, creation time
+within 5 min, live boot ID when available), then invoke absolute System32 `taskkill.exe` with argument
+array `['/PID',pid,'/T','/F']`, `shell:false`. It refuses malformed/wrong-port/stale/wrong-process
+records instead of guessing. There is deliberately no `taskkill /IM node.exe` and no killing by port
+alone. `--port` / `--data-dir` select a non-default instance.
 
-Tested by `tests/shutdown.test.mjs`: real terminal shell + worker-store put, stdin-close → exit 0,
-log file assertions (boot marker, `terminal shells killed: 1`, drained, bye), session JSONL
-survived on disk.
+**Graceful sequence** (`shutdown(reason)`): HTTP, SIGINT/SIGTERM/SIGBREAK and opt-in
+`PI_WEB_EXIT_ON_STDIN_CLOSE=1` all share ONE idempotent promise; duplicate triggers log + join rather
+than force-exiting. `PI_WEB_SHUTDOWN_TIMEOUT_MS` (default 15000, clamped 1–120s) is a watchdog over
+the WHOLE cleanup, including worker termination. A timeout logs the current stage and exits 1.
+
+1. close listener + all connections; log elapsed time.
+2. `terminalHub.closeAll()` — kill-tree shells and close terminal clients/WSS; log live count.
+3. `agentHub.shutdown()` — abort runs and immediately persist every hub session.
+4. drain `storePending` (≤5s), then await `sessionWorker.terminate()` and log completion.
+5. remove the PID record only if its PID+bootId still match this process; never remove a newer boot's
+   record. Log `PID record removed`, then `complete in <ms>ms — bye` and exit 0.
+
+Tests: `tests/shutdown.test.mjs` retains the stdin-close, real terminal/store and JSONL durability
+coverage. `tests/server-stop.test.mjs` covers token/Origin/GET rejection, complete 202, stage logs,
+PID cleanup, CLI graceful stop, a REAL verified force kill of an isolated scratch server, and
+malformed/wrong-process/stale-PID refusal.
 
 ## Upgrade routing (`serve().on("upgrade")`)
 

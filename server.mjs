@@ -7,6 +7,7 @@
  *   GET  /api/health                -> { ok, bootId, piDir }
  *   GET  /api/version               -> { buildId, bootId }
  *   GET  /api/debug/state           -> diagnostics (connections, sessions, uptime)
+ *   POST /api/server/shutdown       -> loopback + token; graceful process shutdown
  *   GET  /api/pi/config             -> providers + defaults from pi config
  *   GET  /api/pi/keys               -> all provider keys from auth.json
  *   POST /api/pi/key               -> { provider } -> key from auth.json
@@ -49,7 +50,7 @@ import { buildProviderCatalog, clientProviders, resolvedKeys, unavailableProvide
 // provider … you could get it when server is started"): GET {baseUrl}/models with the
 // provider's own key and merge the ids into that provider's list, so the picker shows the
 // user's hand-written models PLUS everything the endpoint actually serves.
-import { fetchProviderModelIds, mergeDiscoveredModels } from "./lib/provider-models.mjs";
+import { fetchProviderModelIds, mergeDiscoveredModels, updateDiscoveredModels } from "./lib/provider-models.mjs";
 import { searchMessages, DEFAULT_LIMIT, MAX_LIMIT } from "./lib/session-search.mjs";
 import { rgArgs, parseRgJson } from "./lib/rg-json.mjs";
 import { AgentHub } from "./agent-hub.mjs";
@@ -69,6 +70,7 @@ import { stripBoilerplate } from "./lib/hp2.mjs";
 import { netClassOf } from "./lib/net-class.mjs";
 import { planRangeWindow } from "./lib/range-window.mjs";
 import { resolveSystemPrompt } from "./lib/system-prompt.mjs";
+import { removeServerInfo, serverInfoPath, writeServerInfo } from "./lib/server-info.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
@@ -109,10 +111,10 @@ function logWrite(level, args) {
 console.log = (...a) => { origConsole.log(...a); logWrite("info", a); };
 console.warn = (...a) => { origConsole.warn(...a); logWrite("warn", a); };
 console.error = (...a) => { origConsole.error(...a); logWrite("error", a); };
-function logBootMarker() {
+function logBootMarker(port = PORT) {
 	try {
 		fs.mkdirSync(LOG_DIR, { recursive: true });
-		fs.appendFileSync(path.join(LOG_DIR, `server-${dayStamp()}.log`), `\n===== pi-web boot ${BOOT_ID} · pid ${process.pid} · node ${process.version} · port ${PORT} · build ${BUILD_ID} · dir ${DATA_DIR} =====\n`);
+		fs.appendFileSync(path.join(LOG_DIR, `server-${dayStamp()}.log`), `\n===== pi-web boot ${BOOT_ID} · pid ${process.pid} · node ${process.version} · port ${port} · build ${BUILD_ID} · dir ${DATA_DIR} =====\n`);
 	} catch { /* console-only fallback */ }
 }
 
@@ -130,21 +132,33 @@ function readJsonSafe(file) {
 
 /** JSONC-LITE read for the files a USER hand-edits. `models.json` is documented as a
  *  user-authored file, so a trailing comma or a // comment must not take the whole
- *  provider catalog down (a real file in the wild had both). */
+ *  provider catalog down (a real file in the wild had both).
+ * Diagnostics are deduped by exact file contents: catalog rebuilds happen on every config
+ * request + the 30-minute discovery timer, and identical text must not spam the log. */
+const tolerantJsonDiagnostics = new Map(); // file → raw text of the last reported invalid version
 function readJsonTolerant(file) {
 	let raw = null;
 	try { raw = fs.readFileSync(path.join(PI_DIR, file), "utf8"); } catch { return null; }
-	try { return JSON.parse(raw); } catch { /* try JSONC-lite */ }
+	try {
+		const parsed = JSON.parse(raw);
+		tolerantJsonDiagnostics.delete(file); // a fixed file rearms the diagnostic for a future regression
+		return parsed;
+	} catch { /* try JSONC-lite */ }
+	const report = (level, message) => {
+		if (tolerantJsonDiagnostics.get(file) === raw) return;
+		tolerantJsonDiagnostics.set(file, raw);
+		(level === "warn" ? console.warn : console.error)(message);
+	};
 	try {
 		const stripped = raw
 			.replace(/\/\*[\s\S]*?\*\//g, "")                       // block comments
 			.replace(/(^|[^:"'\\])\/\/[^\n\r]*/g, "$1")            // line comments (not the // in https://)
 			.replace(/,\s*([}\]])/g, "$1");                         // trailing commas
 		const parsed = JSON.parse(stripped);
-		console.warn(`[pi-web] ${file} needed a tolerant parse (comments/trailing commas) — pi itself may reject it`);
+		report("warn", `[pi-web] ${file} needed a tolerant parse (comments/trailing commas) — pi itself may reject it; reporting once per changed invalid version`);
 		return parsed;
 	} catch (err) {
-		console.error(`[pi-web] ${file} is not parsable JSON:`, err?.message || err);
+		report("error", `[pi-web] ${file} is not parsable JSON: ${err?.message || err}`);
 		return null;
 	}
 }
@@ -182,7 +196,11 @@ function piConfig() {
 	const unavailable = fallbackToCatalog ? [] : unavailableProviders(piModelsStore);
 	const origins = [...new Set(providers.map((p) => p.origin))];
 	// what the provider's own /models said (user request: show the provider's OTHER models too)
-	const discovery = [...discoveredModels.entries()].map(([provider, d]) => ({ provider, found: d.ids?.length || 0, added: d.added || 0, at: d.at || null, error: d.error || undefined }));
+	const discovery = [...discoveredModels.entries()].map(([provider, d]) => ({
+		provider, found: d.ids?.length || 0, live: d.liveCount ?? d.ids?.length ?? 0,
+		added: d.added || 0, at: d.at || null, checkedAt: d.checkedAt || d.at || null,
+		stale: d.stale || undefined, error: d.error || undefined,
+	}));
 	return {
 		providers,
 		unavailable,
@@ -429,6 +447,24 @@ app.get("/api/health", (c) => {
 	return c.json({ ok: true, bootId: BOOT_ID, buildId: BUILD_ID, piDir: PI_DIR, netClass });
 });
 app.get("/api/version", (c) => c.json({ buildId: BUILD_ID, bootId: BOOT_ID }));
+// Destructive control is deliberately stricter than the normal localhost exemption:
+// loopback + local Host + explicit token, with Origin validation even when the global
+// origin gate is "off". Query tokens are not accepted on HTTP (header only by requestToken).
+app.post("/api/server/shutdown", (c) => {
+	const req = c.env?.incoming;
+	if (!isLoopback(req) || !isLocalHost(req?.headers?.host)) {
+		return c.json({ error: "forbidden — server shutdown is loopback-only" }, 403);
+	}
+	if (req?.headers?.origin && !browserOriginAllowed(req)) {
+		return c.json({ error: "forbidden — shutdown Origin is not allowlisted" }, 403);
+	}
+	if (!AUTH_TOKEN || !tokenMatches(req)) {
+		return c.json({ error: "unauthorized — shutdown requires x-pi-web-token even on localhost" }, 401);
+	}
+	// Do not closeAllConnections() until THIS 202 response has actually flushed.
+	scheduleShutdownAfterResponse(c.env?.outgoing);
+	return c.json({ ok: true, accepted: true, pid: process.pid, bootId: BOOT_ID }, 202);
+});
 app.get("/api/pi/config", (c) => { refreshModelsStore(); agentHub.defaultModelId = piDefaultModelId(); return c.json(piConfig()); });
 // pi system-prompt files — mirror pi-coding-agent resource-loader resolution exactly:
 // trusted-project .pi/SYSTEM.md wins over agentDir SYSTEM.md (per-name, NOT combined);
@@ -2073,8 +2109,8 @@ let piModelsStore = {};
 // the object ATOMICALLY (one assignment) so a run that reads it mid-refresh can never
 // see a half-built map (refreshModelsStore also runs on every GET /api/pi/config).
 let hubRef = null;
-// discovered[provider] = { ids, at, error } — kept OUTSIDE the (rebuilt) catalog so a
-// refreshModelsStore() (every /api/pi/config) re-applies them instead of dropping them
+// discovered[provider] = { ids, at, checkedAt, liveCount, error, stale, source } — kept
+// OUTSIDE the rebuilt catalog so every /api/pi/config re-applies last-known-good models.
 const discoveredModels = new Map();
 function applyDiscovered(catalog) {
 	for (const [name, d] of discoveredModels) {
@@ -2247,19 +2283,27 @@ hubRef = agentHub; // catalog refreshes (GET /api/pi/config) swap the map in pla
 // For every provider the user can actually run (a resolved key + a baseUrl) ask the
 // endpoint for its model list and merge the ids. Fire-and-forget: a slow/blocked provider
 // must never delay boot, and `discovery` in /api/pi/config reports what happened.
+let discoveryRunning = false;
 async function discoverProviderModels(reason) {
-	for (const p of Object.values(piModelsStore)) {
-		if (!p?.apiKey || !p.baseUrl || p.keyless) continue; // keyless endpoints rarely serve /models
-		const template = (p.models || []).find((m) => m?.headers && Object.keys(m.headers).length) || (p.models || [])[0];
-		const { ids, error } = await fetchProviderModelIds({ baseUrl: p.baseUrl, apiKey: p.apiKey, headers: template?.headers });
-		discoveredModels.set(p.name, { ids, at: Date.now(), error, added: 0 });
-		dlog(`[pi] discover ${p.name}: ${ids.length} models`, error ? `(${error})` : "");
-	}
-	refreshModelsStore(); // re-merge into the (possibly swapped) catalog + hub
-	dlog(`[pi] discovery done (${reason}) — ${Object.keys(piModelsStore).length} provider(s) in the catalog`);
+	// A slow endpoint must not let timer/boot runs overlap and write results out of order.
+	if (discoveryRunning) { dlog(`[pi] discovery skipped (${reason}) — previous run still active`); return; }
+	discoveryRunning = true;
+	try {
+		for (const p of Object.values(piModelsStore)) {
+			if (!p?.apiKey || !p.baseUrl || p.keyless) continue; // keyless endpoints rarely serve /models
+			const template = (p.models || []).find((m) => m?.headers && Object.keys(m.headers).length) || (p.models || [])[0];
+			const { ids, error } = await fetchProviderModelIds({ baseUrl: p.baseUrl, apiKey: p.apiKey, headers: template?.headers });
+			const d = updateDiscoveredModels(discoveredModels.get(p.name), { ids, error }, { source: `${p.baseUrl}\n${p.apiKey}` });
+			discoveredModels.set(p.name, d);
+			dlog(`[pi] discover ${p.name}: ${ids.length} live / ${d.ids.length} known models`, error ? `(${error}; keeping last-known-good)` : "");
+		}
+		refreshModelsStore(); // re-merge into the (possibly swapped) catalog + hub
+		dlog(`[pi] discovery done (${reason}) — ${Object.keys(piModelsStore).length} provider(s) in the catalog`);
+	} finally { discoveryRunning = false; }
 }
 void discoverProviderModels("boot");
-setInterval(() => { void discoverProviderModels("timer"); }, 30 * 60 * 1000).unref?.();
+const MODEL_DISCOVERY_INTERVAL_MS = Math.max(100, Number(process.env.PI_WEB_MODEL_DISCOVERY_MS) || 30 * 60 * 1000);
+setInterval(() => { void discoverProviderModels("timer"); }, MODEL_DISCOVERY_INTERVAL_MS).unref?.();
 
 // MEDIA GC at boot (review report.md M3, 2026-10-27): the disk store had no way back down. Age-based,
 // logged, and off with PI_WEB_MEDIA_TTL_DAYS=0. The bytes are content-addressed, so a purged blob can
@@ -2603,7 +2647,7 @@ function agentConn(ws) {
 				}
 				case "set-auto-retry": {
 					// client setting (Settings → Retry): pushed on every (re)attach + change
-					const cfg = agentHub.setAutoRetry({ enabled: !!m.enabled, attempts: m.attempts, delayMs: m.delayMs });
+					const cfg = agentHub.setAutoRetry({ enabled: !!m.enabled, attempts: m.attempts, delayMs: m.delayMs, maxDelayMs: m.maxDelayMs });
 					safeSend(ws, { type: "auto-retry", id: m.id, ...cfg });
 					break;
 				}
@@ -3110,11 +3154,32 @@ app.get("*", async (c) => {
 });
 
 // --- server + upgrade routing ---------------------------------------------------
+let serverInfoFile = null;
 const httpServer = serve({ fetch: app.fetch, port: PORT, hostname: HOST }, (info) => {
-	logBootMarker();
+	logBootMarker(info.port);
 	console.log(`[pi-web] serving ${PUBLIC}`);
 	console.log(`[pi-web] pi dir: ${PI_DIR}`);
 	console.log(`[pi-web] sessions mirror: ${path.join(DATA_DIR, "sessions")} (worker thread)`);
+	try {
+		serverInfoFile = serverInfoPath(DATA_DIR, info.port);
+		writeServerInfo(serverInfoFile, {
+			kind: "pi-web-ui-server", version: 1, pid: process.pid, port: info.port, bootId: BOOT_ID,
+			startedAt: new Date().toISOString(), execPath: process.execPath,
+			script: path.resolve(process.argv[1] || path.join(__dirname, "server.mjs")), cwd: process.cwd(),
+		});
+		console.log(`[pi-web] pid:       ${process.pid} (boot ${BOOT_ID}; record ${serverInfoFile})`);
+	} catch (err) {
+		serverInfoFile = null;
+		console.warn(`[pi-web] PID record unavailable (HTTP stop still works): ${err?.message || err}`);
+	}
+	const stopArgs = [
+		info.port === 8787 ? "" : `--port ${info.port}`,
+		DATA_DIR === path.join(__dirname, "data") ? "" : `--data-dir ${JSON.stringify(DATA_DIR)}`,
+	].filter(Boolean).join(" ");
+	const stopCommand = `npm run stop${stopArgs ? ` -- ${stopArgs}` : ""}`;
+	const forceCommand = `npm run stop -- --force${stopArgs ? ` ${stopArgs}` : ""}`;
+	console.log(`[pi-web] stop:      ${stopCommand}   (force: ${forceCommand})`);
+	console.log(`[pi-web] log:       ${path.join(LOG_DIR, `server-${dayStamp()}.log`)}`);
 	const nets = Object.values(os.networkInterfaces()).flat();
 	const lan = nets.filter((n) => n && n.family === "IPv4" && !n.internal).map((n) => n.address);
 	console.log(`[pi-web] open:      http://localhost:${info.port}`);
@@ -3150,41 +3215,95 @@ const httpServer = serve({ fetch: app.fetch, port: PORT, hostname: HOST }, (info
 	else socket.destroy();
 });
 
-// --- graceful shutdown (Ctrl+C / SIGTERM / stdin close) -------------------------
-// Node's default Ctrl+C just kills everything: active agent runs die mid-write,
-// debounced persists never flush, and the terminal hub's shells (pty bridge +
-// bash.exe) are ORPHANED. This sequence is deliberate and logged:
-//   1. stop the HTTP listener + destroy every connection (keep-alive, SSE, WS)
-//   2. terminalHub.closeAll() — kill-tree every live shell (no orphans)
-//   3. agentHub.shutdown() — abort live runs (clean agent_end) + flush sessions
-//   4. drain the worker store (wait for in-flight JSONL writes), terminate it
-// Windows note: cross-process child.kill('SIGINT') does NOT run handlers
-// (TerminateProcess) — PI_WEB_EXIT_ON_STDIN_CLOSE=1 makes the parent shell
-// closing our stdin the testable/pipe-friendly equivalent.
+// --- graceful shutdown (HTTP / Ctrl+C / SIGTERM / stdin close) ------------------
+// The HTTP response finishes BEFORE this runs. All triggers share one promise: a racing
+// SIGINT/stdin-close/duplicate request is logged and joined, never an immediate exit(1).
+// A single watchdog covers the WHOLE sequence (worker terminate included), not just store drain.
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
-let shuttingDown = false;
-async function shutdown(reason) {
-	if (shuttingDown) { origConsole.error("[shutdown] second signal — exiting immediately"); process.exit(1); }
-	shuttingDown = true;
-	const t0 = Date.now();
-	console.log(`[shutdown] ${reason} received — draining (pid ${process.pid}, boot ${BOOT_ID})`);
-	try { httpServer.close(); } catch { /* never listening */ }
-	try { httpServer.closeAllConnections?.(); } catch { /* old node */ }
-	let shells = -1;
-	try { shells = terminalHub.closeAll(); }
-	catch (err) { console.error("[shutdown] terminal kill failed:", err?.message || err); }
-	console.log(`[shutdown] terminal shells killed: ${shells}`);
-	let hubSessions = -1;
-	try { hubSessions = agentHub.shutdown(); }
-	catch (err) { console.error("[shutdown] agent flush failed:", err?.message || err); }
-	console.log(`[shutdown] agent runs aborted + sessions flushed (${hubSessions} in hub)`);
-	const deadline = Date.now() + 5000;
-	while (storePending.size > 0 && Date.now() < deadline) await sleepMs(25);
-	console.log(`[shutdown] store drained (${storePending.size} ops pending, ${Date.now() - t0}ms)`);
-	try { await sessionWorker.terminate(); } catch { /* already dead */ }
-	console.log(`[shutdown] complete in ${Date.now() - t0}ms — bye`);
-	process.exit(0);
+const SHUTDOWN_TIMEOUT_MS = Math.max(1000, Math.min(120000, Number(process.env.PI_WEB_SHUTDOWN_TIMEOUT_MS) || 15000));
+let shutdownPromise = null;
+let shutdownReason = "idle";
+let shutdownStage = "idle";
+
+function cleanupServerInfo() {
+	if (!serverInfoFile) return false;
+	const file = serverInfoFile;
+	serverInfoFile = null; // one attempt only; a newer server's record is never removed
+	try { return removeServerInfo(file, { pid: process.pid, bootId: BOOT_ID }); }
+	catch (err) { console.warn(`[shutdown] PID record cleanup failed: ${err?.message || err}`); return false; }
 }
+
+function scheduleShutdownAfterResponse(outgoing) {
+	let scheduled = false;
+	const schedule = () => {
+		if (scheduled) return;
+		scheduled = true;
+		setImmediate(() => void shutdown("HTTP /api/server/shutdown"));
+	};
+	if (outgoing?.once) {
+		outgoing.once("finish", schedule);
+		outgoing.once("close", schedule); // client disconnect after acceptance still permits shutdown
+	} else setTimeout(schedule, 50); // non node-server test adapters
+}
+
+function shutdown(reason) {
+	if (shutdownPromise) {
+		console.log(`[shutdown] duplicate trigger ignored: ${reason} (${shutdownReason}, stage ${shutdownStage})`);
+		return shutdownPromise;
+	}
+	shutdownReason = String(reason || "unknown");
+	shutdownPromise = (async () => {
+		const t0 = Date.now();
+		console.log(`[shutdown] ${shutdownReason} received — draining (pid ${process.pid}, boot ${BOOT_ID})`);
+		const watchdog = setTimeout(() => {
+			console.error(`[shutdown] TIMEOUT after ${Date.now() - t0}ms at stage "${shutdownStage}" — exiting 1; use npm run stop -- --force if a child remains`);
+			cleanupServerInfo();
+			process.exit(1);
+		}, SHUTDOWN_TIMEOUT_MS);
+		try {
+			shutdownStage = "listener close";
+			try { httpServer.close(); } catch (err) { console.warn(`[shutdown] listener close: ${err?.message || err}`); }
+			try { httpServer.closeAllConnections?.(); } catch (err) { console.warn(`[shutdown] connection close: ${err?.message || err}`); }
+			console.log(`[shutdown] listener + connections closed (${Date.now() - t0}ms)`);
+
+			shutdownStage = "terminal cleanup";
+			let shells = -1;
+			try { shells = terminalHub.closeAll(); }
+			catch (err) { console.error("[shutdown] terminal kill failed:", err?.message || err); }
+			console.log(`[shutdown] terminal shells killed: ${shells}`);
+
+			shutdownStage = "agent flush";
+			let hubSessions = -1;
+			try { hubSessions = agentHub.shutdown(); }
+			catch (err) { console.error("[shutdown] agent flush failed:", err?.message || err); }
+			console.log(`[shutdown] agent runs aborted + sessions flushed (${hubSessions} in hub)`);
+
+			shutdownStage = "store drain";
+			const deadline = Date.now() + 5000;
+			while (storePending.size > 0 && Date.now() < deadline) await sleepMs(25);
+			console.log(`[shutdown] store drained (${storePending.size} ops pending, ${Date.now() - t0}ms)`);
+
+			shutdownStage = "worker terminate";
+			try { await sessionWorker.terminate(); }
+			catch (err) { console.warn(`[shutdown] worker terminate: ${err?.message || err}`); }
+			console.log(`[shutdown] session worker terminated (${Date.now() - t0}ms)`);
+
+			shutdownStage = "PID cleanup";
+			const removed = cleanupServerInfo();
+			console.log(`[shutdown] PID record ${removed ? "removed" : "already absent/not owned"}`);
+			clearTimeout(watchdog);
+			console.log(`[shutdown] complete in ${Date.now() - t0}ms — bye`);
+			process.exit(0);
+		} catch (err) {
+			clearTimeout(watchdog);
+			console.error(`[shutdown] fatal during ${shutdownStage}: ${err?.stack || err?.message || err}`);
+			cleanupServerInfo();
+			process.exit(1);
+		}
+	})();
+	return shutdownPromise;
+}
+process.on("exit", () => { cleanupServerInfo(); });
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGBREAK", () => void shutdown("SIGBREAK")); // Windows Ctrl+Break

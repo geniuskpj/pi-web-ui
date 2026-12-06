@@ -154,7 +154,7 @@ user expectation:
 5. leave the versions sidecar alone: an ✎ edit whose resubmit failed keeps its parked delta.
 Auto-retry (`setAutoRetry`) hooks the same op from the `agent_end` handler: only transient failures
 (429/rate-limit/quota/overloaded, 5xx, ECONNRESET/ETIMEDOUT/fetch failed/socket hang up), capped by
-`attempts` (3 × 3 s by default), counter reset by success or any user action — never on 401/403/
+`attempts` (5 by default, with 3s→6s→9s→10s→30s waits and Retry-After), counter reset by success or any user action — never on 401/403/
 invalid-key or context overflow.
 
 **Test pattern (worth reusing):** pi-ai ships a FAUX provider —

@@ -574,9 +574,9 @@ export class ProxyAgent {
 	}
 
 	/** Auto-retry preference (localStorage `pi.autoRetry`, default ON): pushes the
-	 *  hub's retry policy — 3 attempts, 3 s apart — for rate-limit/network errors.
-	 *  Re-sent on every (re)attach so a hub restart picks it up. */
-	async setAutoRetry(cfg: { enabled: boolean; attempts?: number; delayMs?: number }): Promise<any> {
+	 *  hub's retry policy — default 5 attempts with 3s/6s/9s/10s/30s waits — for
+	 *  rate-limit/network/transient-5xx errors. Re-sent on every (re)attach. */
+	async setAutoRetry(cfg: { enabled: boolean; attempts?: number; delayMs?: number; maxDelayMs?: number }): Promise<any> {
 		await this.whenReady(3000);
 		return this.sendAwait({ type: "set-auto-retry", ...cfg }, 8000);
 	}
@@ -592,11 +592,13 @@ export class ProxyAgent {
 
 	/** Push the stored auto-retry preference to the hub (called after each attach). */
 	private pushAutoRetrySetting(): void {
-		let enabled = true, attempts = 3, delayMs = 3000;
+		let enabled = true, attempts = 5, delayMs = 3000;
 		try {
 			enabled = localStorage.getItem("pi.autoRetry") !== "0";
-			attempts = Math.max(0, Math.min(10, Number(localStorage.getItem("pi.autoRetryAttempts")) || 3));
-			delayMs = Math.max(1000, Math.min(60000, Number(localStorage.getItem("pi.autoRetryDelayMs")) || 3000));
+			const a = localStorage.getItem("pi.autoRetryAttempts");
+			const d = localStorage.getItem("pi.autoRetryDelayMs");
+			attempts = a !== null && Number.isFinite(Number(a)) ? Math.max(0, Math.min(10, Number(a))) : 5;
+			delayMs = d !== null && Number.isFinite(Number(d)) ? Math.max(1000, Math.min(60000, Number(d))) : 3000;
 		} catch { /* private mode */ }
 		this.sendMsg({ type: "set-auto-retry", enabled, attempts, delayMs });
 	}

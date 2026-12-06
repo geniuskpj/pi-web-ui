@@ -41,17 +41,22 @@ export function SettingsDialog({
 	const [proxyEnabled, setProxyEnabled] = useState(getProxyUrlSync() !== undefined);
 	const [proxyUrl, setProxyUrl] = useState("");
 	const [token, setToken] = useState("");
-	// auto-retry on 429/network errors (default ON) — mirrors localStorage `pi.autoRetry`
-	// (+ attempts/delayMs, auto-retry UI 2026-10-24: the old UI could only toggle on/off
-	// with "3× · 3s" hardcoded in the label — now the real config is editable)
+	// auto-retry on 429/network/5xx errors (default ON) — attempts + BASE delay are
+	// editable; the default schedule is 5 attempts with 3s/6s/9s/10s/30s waits.
 	const [autoRetry, setAutoRetry] = useState(() => {
 		try { return localStorage.getItem("pi.autoRetry") !== "0"; } catch { return true; }
 	});
 	const [retryAttempts, setRetryAttempts] = useState(() => {
-		try { return Math.max(0, Math.min(10, Number(localStorage.getItem("pi.autoRetryAttempts")) || 3)); } catch { return 3; }
+		try {
+			const raw = localStorage.getItem("pi.autoRetryAttempts");
+			return raw !== null && Number.isFinite(Number(raw)) ? Math.max(0, Math.min(10, Number(raw))) : 5;
+		} catch { return 5; }
 	});
 	const [retryDelayMs, setRetryDelayMs] = useState(() => {
-		try { return Math.max(1000, Math.min(60000, Number(localStorage.getItem("pi.autoRetryDelayMs")) || 3000)); } catch { return 3000; }
+		try {
+			const raw = localStorage.getItem("pi.autoRetryDelayMs");
+			return raw !== null && Number.isFinite(Number(raw)) ? Math.max(1000, Math.min(60000, Number(raw))) : 3000;
+		} catch { return 3000; }
 	});
 	// data-reduction levels (pi.imageLevel / pi.thinkingLevel). The RESOLVED policies are computed on
 	// every render from localStorage, so the parameters shown always match what will be applied.
@@ -458,7 +463,7 @@ export function SettingsDialog({
 								/>
 							</label>
 							<label class="pw-set-inline">
-								<span>Delay (s)</span>
+								<span>Base delay (s)</span>
 								<input
 									type="number" min={1} max={60} step={1} disabled={!autoRetry}
 									value={Math.round(retryDelayMs / 1000)}
@@ -472,10 +477,10 @@ export function SettingsDialog({
 							</label>
 						</div>
 						<div class="pw-hint">
-							A retry drops the 429/error message and continues the same transcript at the failure point: the user
-							turn stays exactly once and tool calls that already finished are not re-run. While a retry is pending
-							the chat shows a countdown — <b>Cancel</b> stops this pending retry (auto-retry stays on for future
-							errors), <b>Retry now</b> fires it immediately. Parked ✎-edit versions survive a retry.
+							A retry drops the error message and continues the same transcript at the failure point. Default:
+							<b>5 attempts</b> with waits of <b>3s → 6s → 9s → 10s → 30s</b> (Retry-After is honoured up to
+							5 min, with bounded jitter). While a retry is pending the chat shows a
+							countdown — <b>Cancel</b> stops this retry, <b>Retry now</b> fires immediately. Parked versions survive.
 						</div>
 					</section>
 

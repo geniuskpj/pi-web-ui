@@ -23,6 +23,7 @@ import { peerStarted, peerEnded, appendJournal, danglingSpawns, peerView, buildP
 // generic streamSimple dispatcher (routes on model.api) and auto-registers the
 // builtin api providers on import
 import { streamSimple } from "@earendil-works/pi-ai/compat";
+import { AUTO_RETRY_DEFAULTS, retryWaitMs } from "./lib/retry-policy.mjs";
 import crypto from "node:crypto";
 
 const HOT_AGENT_CAP = 10;
@@ -940,7 +941,7 @@ export class AgentHub {
 		if (!s) return false;
 		if (/401|403|unauthorized|invalid.?api.?key|authentication|permission/.test(s)) return false;
 		if (/context length|too many tokens|maximum context|context.?window/.test(s)) return false;
-		if (/429|too many requests|rate.?limit|quota exceeded|overloaded|capacity/.test(s)) return true;
+		if (/429|too many requests|rate.?limit|quota exceeded|overloaded|capacity|max_wait_ms|queue.*limit reached|temporarily overloaded/.test(s)) return true;
 		if (/500|502|503|504|bad gateway|service unavailable|gateway timeout|internal server error/.test(s)) return true;
 		if (/econnreset|econnrefused|etimedout|epipe|enotfound|eai_again|socket hang up|fetch failed|network|connection (reset|closed|error)|timeout/.test(s)) return true;
 		return false;
@@ -948,10 +949,12 @@ export class AgentHub {
 
 	/** Auto-retry config (per hub; the client pushes its setting at attach/change). */
 	setAutoRetry(cfg = {}) {
+		const numberOr = (value, fallback) => Number.isFinite(Number(value)) ? Number(value) : fallback;
 		this.autoRetry = {
 			enabled: cfg.enabled !== undefined ? !!cfg.enabled : !!this.autoRetry?.enabled,
-			attempts: Math.max(0, Math.min(10, Number(cfg.attempts ?? this.autoRetry?.attempts ?? 3) || 3)),
-			delayMs: Math.max(0, Math.min(60000, Number(cfg.delayMs ?? this.autoRetry?.delayMs ?? 3000) || 3000)),
+			attempts: Math.max(0, Math.min(10, numberOr(cfg.attempts ?? this.autoRetry?.attempts, AUTO_RETRY_DEFAULTS.attempts))),
+			delayMs: Math.max(0, Math.min(60000, numberOr(cfg.delayMs ?? this.autoRetry?.delayMs, AUTO_RETRY_DEFAULTS.delayMs))),
+			maxDelayMs: Math.max(0, Math.min(300000, numberOr(cfg.maxDelayMs ?? this.autoRetry?.maxDelayMs, AUTO_RETRY_DEFAULTS.maxDelayMs))),
 		};
 		// A1 (reviewer1 #3, user report "cannot cancel auto-retry"): disabling must
 		// also cancel ALREADY-SCHEDULED timers — the old code left entry.retryTimers
@@ -1003,15 +1006,18 @@ export class AgentHub {
 			entry.retryNote = `auto-retry gave up after ${cfg.attempts} attempt(s) — press Retry to try again`;
 			entry.retryGivenUp = true;
 			entry.retryPending = null;
+			console.warn(`[retry] ${sessionId}: ${entry.retryNote}`);
 			this.emitRuntime(sessionId);
 			return;
 		}
-		// Honour a provider-specified wait when the error carries one ("retry after 30",
-		// "retry-after: 30") — bounded to 30 s — and add a little jitter so N sessions that
-		// hit the same rate limit do not retry in lockstep (grok review 2026-10-23).
+		// Default waits are 3s, 6s, 9s, 10s, 30s (custom base delays use exponential
+		// backoff). Retry-After wins when longer (bounded to 5 min); bounded jitter
+		// prevents lockstep. The countdown uses the actual waitMs.
 		const nextAttempt = (entry.retryAttempts || 0) + 1;
-		const ra = /retry[- ]?after[^0-9]{0,6}(\d{1,3})/i.exec(String(failedMessage?.errorMessage || ""));
-		const waitMs = Math.max(cfg.delayMs, ra ? Math.min(30000, Number(ra[1]) * 1000) : 0) + Math.floor(Math.random() * 250);
+		const { waitMs } = retryWaitMs({
+			attempt: nextAttempt, delayMs: cfg.delayMs, maxDelayMs: cfg.maxDelayMs,
+			errorMessage: failedMessage?.errorMessage,
+		});
 		entry.retryNote = `retrying (${nextAttempt}/${cfg.attempts})…`;
 		entry.retryGivenUp = false;
 		this._cancelAutoRetry(entry);
@@ -1020,6 +1026,7 @@ export class AgentHub {
 		// runtime frame — every device renders the same server-driven countdown;
 		// retryAt (epoch ms) lets clients tick locally without server pushes.
 		entry.retryPending = { attempt: nextAttempt, attempts: cfg.attempts, retryAt: Date.now() + waitMs, delayMs: waitMs, epoch };
+		console.log(`[retry] ${sessionId}: scheduling ${nextAttempt}/${cfg.attempts} in ${(waitMs / 1000).toFixed(1)}s — ${String(failedMessage?.errorMessage || "transient error").slice(0, 180)}`);
 		this.emitRuntime(sessionId);
 		entry.retryTimer = setTimeout(() => {
 			entry.retryTimer = null;
@@ -1040,8 +1047,25 @@ export class AgentHub {
 			// instead would lag behind the NEXT failure's agent_end (retry's promise
 			// resolves at run end) and the cap check would under-count → over-run.
 			entry.retryAttempts = nextAttempt;
+			const onDispatchFailure = (reason) => {
+				const why = String(reason || "unknown dispatch failure").slice(0, 220);
+				console.warn(`[retry] ${sessionId}: dispatch ${nextAttempt}/${cfg.attempts} failed: ${why}`);
+				// A newer prompt/abort/edit resets retryAttempts; never resurrect a stale chain.
+				if (entry.retryAttempts !== nextAttempt || !this.autoRetry?.enabled || this.discarded.has(sessionId)) return;
+				if (nextAttempt >= cfg.attempts || /nothing to retry|no live session/i.test(why)) {
+					entry.retryNote = `auto-retry dispatch failed after ${nextAttempt} attempt(s): ${why} — press Retry`;
+					entry.retryGivenUp = true;
+					entry.retryPending = null;
+					this.emitRuntime(sessionId);
+					return;
+				}
+				// A refusal/throw before the model run used to stop the whole chain silently.
+				// Keep the committed attempt, but schedule the next one with the original 503.
+				this._maybeScheduleAutoRetry(entry, sessionId, failedMessage);
+			};
 			this.retry(sessionId, { reason: "auto" })
-				.catch((err) => console.error(`[hub] auto-retry failed for ${sessionId}:`, err?.message || err));
+				.then((r) => { if (r?.ok === false) onDispatchFailure(r.reason); })
+				.catch((err) => onDispatchFailure(err?.message || err));
 		}, waitMs);
 		if (typeof entry.retryTimer?.unref === "function") entry.retryTimer.unref();
 	}

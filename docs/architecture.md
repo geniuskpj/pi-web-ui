@@ -32,7 +32,7 @@ Browser (any device)                 Node server (:8787)
 |---|---|
 | `server.mjs` (1570 L) | Hono app: auth gate, REST, exec bridge, fs endpoints, LLM proxy, static serving, WS routing/upgrade, builtin tools (read/write/edit/bash), pi extension loader |
 | `terminal-hub.mjs` (998 L) | Pseudo-terminal hub: pty tier (msys2 `script.exe`) / pipes tier (`bash -i`), JSON-frame WS protocol, replay ring, session lifecycle |
-| `agent-hub.mjs` | **Server-side agent sessions — the DEFAULT chat path**: Agent per session with in-process tools (builtin+pi extensions), effective system prompt, settings.json default model; subscribe-first attach, debounced persist, per-session SSE subscriber sets; `retry()` resumes a failed run AT THE FAILURE POINT (drop the error message → `agent.continue()`; no duplicated user turn, completed tools not re-run) with auto-retry (3×3 s) for rate-limit/network errors |
+| `agent-hub.mjs` | **Server-side agent sessions — the DEFAULT chat path**: Agent per session with in-process tools (builtin+pi extensions), effective system prompt, settings.json default model; subscribe-first attach, debounced persist, per-session SSE subscriber sets; `retry()` resumes a failed run AT THE FAILURE POINT (drop the error message → `agent.continue()`; no duplicated user turn, completed tools not re-run) with auto-retry (default 5 attempts, 3s→6s→9s→10s→30s waits) for rate-limit/network/transient-5xx errors |
 | `session-worker.mjs` (89 L) | Worker-thread JSONL session store (atomic tmp+rename writes) |
 | `session-id.mjs` (5 L) | Shared `SESSION_ID_RE` (`^[A-Za-z0-9_-]{1,80}$`) used on both sides of the worker seam |
 | `lib/pi-catalog.mjs` | merged provider catalog: builtin catalog ∪ `models-store.json` ∪ `.pi/models.json` ∪ `auth.json`; usable-only projection for the picker, keyless placeholder, `$ENV` keys |
@@ -148,9 +148,11 @@ refresh, `?session=` restore.
   accepted on `/ws/*` upgrades ONLY. Non-browser clients send no Origin and are unaffected.
 - **Always-token endpoints** (even from loopback, in any gate mode): `POST /api/exec/tool`,
   `GET /api/pi/keys` (EVERY provider key — the strongest secrets oracle) and `GET /api/ws/file`
-  (content). Content execution and secret reads justify it: a drive-by page can send simple cross-origin
-  POSTs (text/plain, no preflight) and DNS-rebinding can reach loopback — the token header is unforgeable
-  cross-origin. Contrast (blanket gate only, i.e. loopback-friendly or valid-token): `GET /api/exec/tools`
+  (content). `POST /api/server/shutdown` is additionally **loopback + local-Host only** and validates
+  a present Origin in every gate mode. Content execution, secret reads and process control justify it:
+  a drive-by page can send simple cross-origin POSTs (text/plain, no preflight) and DNS-rebinding can
+  reach loopback — the token header is unforgeable cross-origin. Contrast (blanket gate only, i.e.
+  loopback-friendly or valid-token): `GET /api/exec/tools`
   (tool META, no execute), `GET /api/ws/files` (listings), `POST /api/pi/key` (one provider's key),
   `/api/sessions` and `/api/debug/state` (audit tail). Asserted by `npm run test:security` (the
   2026-10-23 rows run from a REAL non-loopback peer).
@@ -186,10 +188,12 @@ pi's file and is not read here); `.pi/auth.json` etc. stay
 | `PI_WEB_DEBUG` | off | verbose server logging |
 | `PI_WEB_LOG_DIR` | `<PI_WEB_DATA_DIR>/logs` | console tee target: daily `server-YYYYMMDD.log` (ISO timestamps + info/warn/error); a broken dir falls back to console-only |
 | `PI_WEB_EXIT_ON_STDIN_CLOSE` | off | run the graceful-shutdown sequence when the parent closes stdin (pipe-friendly Ctrl+C; used by tests) |
+| `PI_WEB_SHUTDOWN_TIMEOUT_MS` | `15000` | watchdog over the entire graceful shutdown (listener → shells → agents → store → worker → PID cleanup), clamped 1000–120000ms |
 | `PI_WEB_WS_DEFLATE` | on | `off` disables permessage-deflate on ALL WebSockets (agent, sync, terminal) |
 | `PI_WEB_MEDIA_TTL_DAYS` | `30` | age-based GC for the image store (`data/media`); `0` keeps everything |
 | `PI_WEB_MEDIA_CACHE_MB` | `64` | in-memory read cache in front of the media disk store |
 | `PI_WEB_DATA_REDUCTION_DEBUG` | off | `1` logs one `[data-reduction]` line per block (modes · forwarded · dropped bytes · flushes) |
+| `PI_WEB_MODEL_DISCOVERY_MS` | `1800000` | provider `/models` refresh interval; last-known-good ids survive errors/empty/shorter responses; overlapping runs are skipped |
 | `PI_WEB_TERM_COLS` / `PI_WEB_TERM_LINES` | `110` / `32` | terminal grid (stty in the pty tier, `COLUMNS`/`LINES` in the pipe tier) |
 | `PI_WEB_TERM_BRIDGE` | auto | `conhost` forces Windows ConPTY, `0`/`pipes` forces the pipe tier, a path uses that exe as an msys-pty bridge; unset → auto-provision msys2 `script.exe` into `data/bin/script/` (sha256-pinned, proven by running it) |
 | `PI_WEB_TERM_ORIGIN` | auto | extra `host[:port]` names for the GLOBAL Host/Origin allowlist (every `/api/*` route and all three WS endpoints). Exact `host:port` matching — a TLS reverse proxy needs its public form (`name:443`). Localhost, `os.hostname()` and interface IPs are always allowed |

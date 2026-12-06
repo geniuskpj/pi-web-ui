@@ -6,7 +6,7 @@
 // merge must add the 84 the user never wrote while leaving their own entries untouched.
 //
 // Usage: node tests/provider-models.test.mjs
-import { parseModelList, mergeDiscoveredModels } from "../lib/provider-models.mjs";
+import { parseModelList, mergeDiscoveredModels, updateDiscoveredModels } from "../lib/provider-models.mjs";
 
 let passed = 0, failed = 0;
 const check = (name, ok, extra = "") => {
@@ -64,6 +64,26 @@ const check = (name, ok, extra = "") => {
 		return bare.headers === undefined && bare.compat === undefined;
 	})());
 	check("D7 the user's own model entry is untouched (no mutation, one id added)", JSON.stringify(models[0]) === before && added.length === 1);
+}
+
+// DISCOVERY REFRESHES MUST NOT ERASE LAST-KNOWN-GOOD MODELS (user report: newly shown
+// models disappeared after later turns/config refreshes). Pin transient failures, shorter
+// successful lists and endpoint/account changes independently of mergeDiscoveredModels().
+{
+	const first = updateDiscoveredModels(undefined, { ids: ["a", "b"] }, { at: 100, source: "endpoint\nkey-a" });
+	check("R1 the first good discovery is stored", JSON.stringify(first.ids) === '["a","b"]' && first.liveCount === 2 && first.at === 100);
+	const failedRefresh = updateDiscoveredModels(first, { ids: [], error: "HTTP 500" }, { at: 200, source: "endpoint\nkey-a" });
+	check("R2 a failed refresh preserves every known id", JSON.stringify(failedRefresh.ids) === '["a","b"]');
+	check("R2 failure is marked stale without rewriting the last-good timestamp", failedRefresh.stale === true && failedRefresh.at === 100 && failedRefresh.checkedAt === 200 && failedRefresh.liveCount === 0);
+	const rebuilt = mergeDiscoveredModels("p", [{ id: "base", api: "openai-completions" }], failedRefresh.ids);
+	check("R2 rebuilding the picker after failure keeps base + discovered models", rebuilt.models.length === 3 && rebuilt.added.length === 2);
+	const shorter = updateDiscoveredModels(failedRefresh, { ids: ["b", "c"] }, { at: 300, source: "endpoint\nkey-a" });
+	check("R3 a shorter successful list accumulates instead of removing models", JSON.stringify(shorter.ids) === '["a","b","c"]');
+	check("R3 a good refresh clears stale state and records the live count", shorter.stale === undefined && shorter.error === undefined && shorter.liveCount === 2 && shorter.at === 300);
+	const otherAccount = updateDiscoveredModels(shorter, { ids: ["z"] }, { at: 400, source: "endpoint\nkey-b" });
+	check("R4 changing credentials/endpoint does not leak the old account's models", JSON.stringify(otherAccount.ids) === '["z"]');
+	const firstFailure = updateDiscoveredModels(undefined, { ids: [], error: "timeout" }, { at: 500, source: "endpoint\nkey-a" });
+	check("R5 a first-attempt failure has no phantom last-good models", firstFailure.ids.length === 0 && firstFailure.error === "timeout");
 }
 
 console.log(`\n[provider-models] ${passed} passed, ${failed} failed`);

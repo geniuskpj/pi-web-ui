@@ -2,7 +2,7 @@
 // (user request 2026-10-23: "current retry after 429/network error resends the
 // user prompt — it should be retried right before the error: remove the 429/err
 // message and retry from the user turn"; "version should be sustained for
-// retry/edit by 429/network error"; "add option for auto retry (3 times, 3s)").
+// retry/edit by 429/network error"; "add option for auto retry (now 5 attempts with 3/6/9/10/30s waits)").
 //
 // Hermetic: pi-ai's FAUX provider scripts assistant messages (including
 // stopReason "error" + errorMessage, exactly how pi encodes a 429), so no
@@ -21,6 +21,7 @@
 // pi-ai 1.4.0: the faux provider + generic dispatcher live on the compat subpath
 import { registerFauxProvider, fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/compat";
 import { AgentHub } from "../agent-hub.mjs";
+import { AUTO_RETRY_DEFAULTS, retryWaitMs } from "../lib/retry-policy.mjs";
 
 let pass = 0, fail = 0;
 const check = (name, cond, detail = "") => {
@@ -31,6 +32,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const textOf = (m) => (typeof m?.content === "string" ? m.content : (m?.content || []).filter((b) => b?.type === "text").map((b) => b.text || "").join("\n"));
 const RATE_LIMIT = () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 Too Many Requests — rate limit exceeded" });
 const AUTH_ERROR = () => fauxAssistantMessage("", { stopReason: "error", errorMessage: "401 Unauthorized — invalid API key" });
+const QUEUE_OVERLOAD = `router policy class "default" queue max_wait_ms limit reached (current=15000, limit=15000)`;
+const KIMI_503 = `Error — 503: {"message":"Service temporarily overloaded","type":"Overloaded","code":503}`;
 const ok = (text) => fauxAssistantMessage([fauxText(text)]);
 
 function makeHub({ versions, tools } = {}) {
@@ -150,6 +153,8 @@ async function waitFor(fn, ms = 5000) {
 		hub._isRetryableError({ errorMessage: "fetch failed" }) === true &&
 		hub._isRetryableError({ errorMessage: "ECONNRESET" }) === true &&
 		hub._isRetryableError({ errorMessage: "503 Service Unavailable" }) === true &&
+		hub._isRetryableError({ errorMessage: QUEUE_OVERLOAD }) === true &&
+		hub._isRetryableError({ errorMessage: KIMI_503 }) === true &&
 		hub._isRetryableError({ errorMessage: "401 Unauthorized" }) === false &&
 		hub._isRetryableError({ errorMessage: "maximum context length exceeded" }) === false);
 }
@@ -218,7 +223,7 @@ async function waitFor(fn, ms = 5000) {
 	check("still exactly one user turn", msgs.filter((m) => m.role === "user").length === 1);
 }
 
-// --- 9) Retry-After is honoured (bounded), instead of the flat delay ------------
+// --- 9) Retry-After overrides the computed backoff ----------------------------
 {
 	const { hub, faux } = makeHub();
 	hub.setAutoRetry({ enabled: true, attempts: 2, delayMs: 10 });
@@ -346,6 +351,87 @@ async function waitFor(fn, ms = 5000) {
 	faux.setResponses([RATE_LIMIT()]);
 	await hub.prompt(id, "later");
 	check("budget intact — next failure is still attempt 1", hub.getRuntime(id)?.retry?.attempt === 1, JSON.stringify(hub.getRuntime(id)?.retry));
+	hub.setAutoRetry({ enabled: false }); // do not leak this timer into later faux-provider tests
+}
+
+// --- 10) transient-503 schedule: 3/6/9/10/30s, capped, Retry-After aware ---
+{
+	const opts = { delayMs: AUTO_RETRY_DEFAULTS.delayMs, maxDelayMs: AUTO_RETRY_DEFAULTS.maxDelayMs, random: 0 };
+	const w1 = retryWaitMs({ ...opts, attempt: 1, errorMessage: "503 Service Unavailable" });
+	const w2 = retryWaitMs({ ...opts, attempt: 2, errorMessage: "503 Service Unavailable" });
+	const w3 = retryWaitMs({ ...opts, attempt: 3, errorMessage: "503 Service Unavailable" });
+	const w4 = retryWaitMs({ ...opts, attempt: 4, errorMessage: "503 Service Unavailable" });
+	const w5 = retryWaitMs({ ...opts, attempt: 5, errorMessage: "503 Service Unavailable" });
+	check("503 waits follow 3s → 6s → 9s → 10s → 30s",
+		w1.backoffMs === 3000 && w2.backoffMs === 6000 && w3.backoffMs === 9000 && w4.backoffMs === 10000 && w5.backoffMs === 30000);
+	check("10% jitter is included and bounded to 5s", w1.waitMs === 3300 && w5.waitMs === 33000 && w5.jitterMs === 3000);
+	const later = retryWaitMs({ ...opts, attempt: 6, errorMessage: "503 Service Unavailable" });
+	check("later attempts repeat the 30s cap", later.backoffMs === 30000 && later.waitMs === 33000);
+	const custom = retryWaitMs({ attempt: 3, delayMs: 10000, maxDelayMs: 120000, random: 0, errorMessage: "503" });
+	check("custom base delays still use exponential backoff", custom.backoffMs === 40000 && custom.waitMs === 44000);
+	const retryAfter = retryWaitMs({ ...opts, attempt: 3, errorMessage: "503 — retry-after: 60" });
+	check("a longer Retry-After overrides the scheduled backoff", retryAfter.retryAfterMs === 60000 && retryAfter.waitMs === 65000);
+	const hugeAfter = retryWaitMs({ ...opts, attempt: 1, errorMessage: "503 — retry-after: 999" });
+	check("Retry-After is honoured up to five minutes", hugeAfter.retryAfterMs === 300000 && hugeAfter.waitMs === 305000);
+	const queueWait = retryWaitMs({ ...opts, attempt: 1, errorMessage: QUEUE_OVERLOAD });
+	check("router max_wait_ms becomes a 15s provider wait even without a numeric 503", queueWait.retryAfterMs === 15000 && queueWait.waitMs === 16500);
+	const zero = retryWaitMs({ attempt: 1, delayMs: 0, maxDelayMs: 120000, random: 0 });
+	check("zero configured delay stays zero (no hidden fallback)", zero.waitMs === 0);
+}
+{
+	const { hub } = makeHub();
+	const defaults = hub.setAutoRetry({ enabled: true });
+	check("hub defaults are 5 attempts / 3s base / 30s cap", defaults.attempts === 5 && defaults.delayMs === 3000 && defaults.maxDelayMs === 30000);
+	const zero = hub.setAutoRetry({ enabled: true, attempts: 0, delayMs: 0 });
+	check("hub respects explicit zero attempts and delay", zero.attempts === 0 && zero.delayMs === 0);
+}
+{
+	const { hub, faux } = makeHub();
+	hub.setAutoRetry({ enabled: true, attempts: 3, delayMs: 20, maxDelayMs: 100 });
+	const unavailable = () => fauxAssistantMessage("", { stopReason: "error", errorMessage: KIMI_503 });
+	faux.setResponses([unavailable(), unavailable(), ok("Kimi recovered after backoff")]);
+	const id = "retrytest0000000000000000000503";
+	hub.getSession(id, { messages: [] });
+	await hub.prompt(id, "test Kimi retry");
+	const recovered = await waitFor(() => textOf(msgsOf(hub, id).at(-1)).includes("Kimi recovered after backoff"));
+	check("two transient Kimi 503s recover on the third model call", recovered && faux.state.callCount === 3, `calls=${faux.state.callCount} messages=${JSON.stringify(msgsOf(hub, id).map((m) => ({ role: m.role, stopReason: m.stopReason, error: m.errorMessage, text: textOf(m) })))}`);
+	check("503 retries still resume one user turn", msgsOf(hub, id).filter((m) => m.role === "user").length === 1);
+}
+
+// --- 11) a dispatch refusal/throw does not silently kill the retry chain -------------
+{
+	const { hub, faux } = makeHub();
+	hub.setAutoRetry({ enabled: true, attempts: 2, delayMs: 20, maxDelayMs: 100 });
+	faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: KIMI_503 })]);
+	const id = "retrytest000000000000000dispatch";
+	hub.getSession(id, { messages: [] });
+	await hub.prompt(id, "test dispatch recovery");
+	let dispatches = 0;
+	hub.retry = async () => {
+		dispatches++;
+		if (dispatches === 1) return { ok: false, reason: "a run is already streaming" };
+		return { ok: true };
+	};
+	const rescheduled = await waitFor(() => hub.getRuntime(id)?.retry?.attempt === 2 && dispatches === 1);
+	check("an ok:false dispatch schedules the next attempt", rescheduled, JSON.stringify(hub.getRuntime(id)?.retry));
+	const finished = await waitFor(() => dispatches === 2);
+	check("the rescheduled dispatch actually fires", finished && hub.sessions.get(id).retryAttempts === 2);
+	hub.setAutoRetry({ enabled: false });
+}
+{
+	const { hub, faux } = makeHub();
+	hub.setAutoRetry({ enabled: true, attempts: 2, delayMs: 20, maxDelayMs: 100 });
+	faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: KIMI_503 })]);
+	const id = "retrytest000000000000dispatchthrow";
+	hub.getSession(id, { messages: [] });
+	await hub.prompt(id, "test thrown dispatch recovery");
+	let dispatches = 0;
+	hub.retry = async () => { dispatches++; if (dispatches === 1) throw new Error("temporary dispatch throw"); return { ok: true }; };
+	const rescheduled = await waitFor(() => hub.getRuntime(id)?.retry?.attempt === 2 && dispatches === 1);
+	check("a thrown dispatch also reschedules", rescheduled);
+	await waitFor(() => dispatches === 2);
+	check("the throw recovery dispatched twice", dispatches === 2);
+	hub.setAutoRetry({ enabled: false });
 }
 
 console.log(`\n[retry] ${pass} passed, ${fail} failed`);

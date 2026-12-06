@@ -90,10 +90,11 @@ Covers `src/main.tsx`, `src/ui/chat.tsx`, `src/storage.ts`, `src/local-storage-b
   of an ✎ edit keeps its parked version. The `?local=1` in-browser loop mirrors the semantics locally
   (`agent.continue()` + the dangling-toolCall repair — tool_use without tool_result is invalid for
   Anthropic/OpenAI-style APIs).
-- Auto-retry (2026-10-23): Settings → Retry (default ON, `localStorage pi.autoRetry`), pushed to the hub
-  after every attach (`{type:"set-auto-retry"}`). Only transient failures are retried (429/rate-limit/
-  quota/5xx/network), 3 attempts 3 s apart; the counter resets on success or any user action, and auth /
-  context-overflow errors are never retried. Progress shows in the runtime preview ("retrying (2/3)…").
+- Auto-retry (2026-10-23; backoff updated 2026-12-06): Settings → Retry (default ON, `localStorage
+  pi.autoRetry`), pushed after every attach (`{type:"set-auto-retry"}`). Only transient failures are retried
+  (429/rate-limit/quota/5xx/network). Default = 5 attempts with waits of 3s/6s/9s/10s/30s, plus 10–20%
+  jitter (max 5s); Retry-After wins up to 5 min. Attempts/base delay are editable (custom bases use exponential backoff).
+  The counter resets on success/user action; auth/context-overflow errors are never retried. Progress shows in the runtime preview ("retrying (2/5)…").
 - Composer: Enter=send / Shift+Enter=newline, IME-safe (isComposing/229), draft persisted
   (`pi.web.draft`), auto-grow ≤200px, Send↔Stop with text labels, `sending` ref + a ≤1s busy-wait for
   `isStreaming` as the double-send guard. Attachments: text files inlined as fenced blocks with a fence
@@ -170,8 +171,10 @@ Reads `window.__PI_PROVIDERS` (pi-import.ts, `pi.modelsCache`) — the SERVER's 
 in `.pi/models.json` and providers that only exist in `auth.json`. Every OPEN re-fetches
 `/api/pi/config` (async, `cfgTick` bumps the memo) so a hand-edited models.json is visible without a
 reload, and the group header appends `· custom` (origin `models.json`) / `· no key` (keyless provider) /
-`· +N from provider` (ids discovered from the provider's own `/models` at server start, `discovered: true` →
-each row gets a `new` chip). A `hidden (no key)` footer lists providers the UI cannot run, with reasons.
+`· +N from provider` (ids discovered from the provider's own `/models`, `discovered: true` → each row gets a
+`new` chip). Boot and picker-open requests can overlap: `fetchAndApplyConfig()` is LATEST-REQUEST-WINS, so
+an older response cannot replace newer discovered models in memory/localStorage. A `hidden (no key)` footer
+lists providers the UI cannot run, with reasons.
 
 ## Data use: the image pipeline (2026-10-25 — model + wiring contract)
 

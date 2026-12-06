@@ -97,9 +97,15 @@ export async function fetchPiConfig(): Promise<PiConfig | null> {
 	}
 }
 
+// Multiple callers race at boot and whenever the model picker opens. Only the latest
+// request may replace memory + localStorage; an older response must never erase newly
+// discovered models after a newer response has already landed.
+let configRequestSeq = 0;
 export async function fetchAndApplyConfig(): Promise<PiConfig | null> {
+	const seq = ++configRequestSeq;
 	const config = await fetchPiConfig();
-	if (config) applyConfig(config);
+	if (!config || seq !== configRequestSeq) return null;
+	applyConfig(config);
 	return config;
 }
 
