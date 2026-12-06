@@ -428,13 +428,18 @@ runs from `agent_end` when `_isRetryableError(msg)` matches transient failures o
 (429/rate-limit/quota/overloaded, 5xx, ECONNRESET/ETIMEDOUT/"fetch failed"/socket hang up/…), NOT
 auth/context overflow. Default waits are **3s, 6s, 9s, 10s, 30s** (later attempts repeat 30s);
 custom base delays use exponential backoff. Jitter is 10–20% capped at 5s, and Retry-After wins up
-to 5 minutes. NVIDIA `max_wait_ms current=X limit=Y` is also treated as a provider wait (15s in the
-Kimi K3.1 router example), even if the outer message omits a numeric 503. A dispatch `{ok:false}` or
+to 5 minutes. Arena guidance (2026-12-06): NVIDIA `queue max_wait_ms limit reached (current=X,
+limit=Y)` is an ADMISSION cap, not a Retry-After — the numbers are NOT parsed into a sleep; on that
+body the first 3s hop is skipped (first retry ~6s) so we do not immediately re-stampede the queue.
+A global in-flight LLM semaphore (`PI_WEB_LLM_CONCURRENCY`, default 2) bounds cross-session
+concurrency, since lockstep retries keep the router queue pegged. Same-turn retry is safe for this
+admission 503 (no generation started); mid-stream deaths drop the partial tail so tools are not
+re-executed. A dispatch `{ok:false}` or
 throw no longer kills the chain silently: it is logged and the next attempt is scheduled (stale chains
 after user actions are ignored). `entry.retryAttempts` caps the chain and resets on success/user action;
 runtime carries the actual countdown. Failure detection accepts `stopReason==="error"` OR a
 bare `errorMessage` (matching the peer path). Timers are cleared by abort/discard/shutdown/prompt/edit/manual
-retry. Tests: `tests/retry.test.mjs` (70 checks: exact Kimi overload messages, queue timing, dispatch recovery, no-attach default).
+retry. Tests: `tests/retry.test.mjs` (74 checks: exact Kimi overload messages, admission-cap semantics, dispatch recovery, no-attach default, concurrency cap).
 
 
 Agent per session (**the DEFAULT chat path since 2026-10-21**); `getApiKey` reads `.pi/auth.json`

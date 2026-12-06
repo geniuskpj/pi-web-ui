@@ -36,7 +36,7 @@ const QUEUE_OVERLOAD = `router policy class "default" queue max_wait_ms limit re
 const KIMI_503 = `Error — 503: {"message":"Service temporarily overloaded","type":"Overloaded","code":503}`;
 const ok = (text) => fauxAssistantMessage([fauxText(text)]);
 
-function makeHub({ versions, tools } = {}) {
+function makeHub({ versions, tools, llmConcurrency } = {}) {
 	const faux = registerFauxProvider({ api: "faux", provider: "faux", models: [{ id: "faux-1", reasoning: false, input: ["text", "image"] }] });
 	const hub = new AgentHub({
 		modelsStore: { faux: { name: "faux", models: [faux.getModel("faux-1")] } },
@@ -45,6 +45,7 @@ function makeHub({ versions, tools } = {}) {
 		broadcast: () => {},
 		getTools: () => tools || [],
 		versions,
+		llmConcurrency,
 	});
 	return { hub, faux };
 }
@@ -374,7 +375,9 @@ async function waitFor(fn, ms = 5000) {
 	const hugeAfter = retryWaitMs({ ...opts, attempt: 1, errorMessage: "503 — retry-after: 999" });
 	check("Retry-After is honoured up to five minutes", hugeAfter.retryAfterMs === 300000 && hugeAfter.waitMs === 305000);
 	const queueWait = retryWaitMs({ ...opts, attempt: 1, errorMessage: QUEUE_OVERLOAD });
-	check("router max_wait_ms becomes a 15s provider wait even without a numeric 503", queueWait.retryAfterMs === 15000 && queueWait.waitMs === 16500);
+	check("router max_wait_ms is NOT a sleep hint: no retry-after, first hop skipped to 6s", queueWait.queueLimited === true && queueWait.retryAfterMs === 0 && queueWait.backoffMs === 6000 && queueWait.waitMs === 6600);
+	const queueLater = retryWaitMs({ ...opts, attempt: 3, errorMessage: QUEUE_OVERLOAD });
+	check("queue-limited later attempts still follow the schedule", queueLater.backoffMs === 9000 && queueLater.waitMs === 9900);
 	const zero = retryWaitMs({ attempt: 1, delayMs: 0, maxDelayMs: 120000, random: 0 });
 	check("zero configured delay stays zero (no hidden fallback)", zero.waitMs === 0);
 }
@@ -466,6 +469,36 @@ async function waitFor(fn, ms = 5000) {
 	const { failed } = hub._settleRuntime(id, entry);
 	check("_settleRuntime treats a bare errorMessage as a failed run (matches the peer path)", failed === true);
 	check("a bare errorMessage is classified retryable", hub._isRetryableError({ errorMessage: KIMI_503 }) === true);
+}
+
+// --- 14) global in-flight LLM cap: concurrent sessions share one semaphore --------
+// Arena guidance on NVIDIA queue max_wait_ms 503s: cap in-flight requests per key (1-2);
+// retry storms from concurrent sessions keep the router queue pegged.
+{
+	let inflight = 0, maxInflight = 0;
+	const step = async () => { inflight++; maxInflight = Math.max(maxInflight, inflight); await sleep(80); inflight--; return ok("x"); };
+	const { hub, faux } = makeHub({ llmConcurrency: 1 });
+	faux.setResponses([step, step, step, step]);
+	hub.getSession("conc-a-0000000000000000000001", { messages: [] });
+	hub.getSession("conc-b-0000000000000000000002", { messages: [] });
+	await Promise.all([hub.prompt("conc-a-0000000000000000000001", "a"), hub.prompt("conc-b-0000000000000000000002", "b")]);
+	check("cap=1 serializes cross-session LLM calls", maxInflight === 1, `maxInflight=${maxInflight}`);
+	hub.setAutoRetry({ enabled: false });
+}
+{
+	let inflight = 0, maxInflight = 0;
+	const step = async () => { inflight++; maxInflight = Math.max(maxInflight, inflight); await sleep(80); inflight--; return ok("x"); };
+	const { hub, faux } = makeHub({ llmConcurrency: 0 }); // unlimited
+	faux.setResponses([step, step, step, step]);
+	hub.getSession("conc-c-0000000000000000000003", { messages: [] });
+	hub.getSession("conc-d-0000000000000000000004", { messages: [] });
+	await Promise.all([hub.prompt("conc-c-0000000000000000000003", "c"), hub.prompt("conc-d-0000000000000000000004", "d")]);
+	check("cap=0 allows concurrent LLM calls", maxInflight === 2, `maxInflight=${maxInflight}`);
+	hub.setAutoRetry({ enabled: false });
+}
+{
+	const { hub } = makeHub();
+	check("default hub cap is 2 (PI_WEB_LLM_CONCURRENCY)", hub.llmConcurrency === 2, String(hub.llmConcurrency));
 }
 
 console.log(`\n[retry] ${pass} passed, ${fail} failed`);

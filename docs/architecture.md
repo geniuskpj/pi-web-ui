@@ -1,6 +1,6 @@
 # pi-web-ui — Architecture
 
-> Updated 2026-10-27 · Index + reading order: [docs/README.md](README.md)
+> Updated 2026-11-21 · Index + reading order: [docs/README.md](README.md)
 
 Docs index: **architecture.md** (this file) · [server.md](server.md) · [terminal.md](terminal.md) · [client.md](client.md)
 
@@ -51,6 +51,7 @@ Browser (any device)                 Node server (:8787)
 | `vendor-wterm.mjs` (136 L) | Downloads prebuilt `@wterm/dom`+`@wterm/core` npm tarballs, esbuild-bundles one ESM file into `public/vendor/wterm/` |
 | `src/main.tsx` (675 L) | Boot: storage init, token-aware fetch/WS monkeypatch, system-prompt resolve, tools prefetch, Agent creation, session load/save/delete, App shell |
 | `src/ui/chat.tsx` (964 L) | Message rendering (markdown after end, plain while streaming), tool rows keyed by toolCallId, UI-only partials map, composer/editor, attachments, usage bar |
+| `src/ui/file-attachments.ts` | Shared text-attachment wire serializer + display parser; sent files render as collapsed, expandable file blocks without changing the agent payload |
 | `src/ui/terminal.tsx` (923 L) | Terminal dock client: wterm lifecycle, WS JSON protocol, OSC 133/7 scanner, mobile entry bar, click-to-move, key strip |
 | `src/ui/file-picker.tsx` (491 L) | Workspace explorer dialog: two panes, preview cache, multi-select batch attach |
 | `src/storage.ts` (248 L) | Store classes over LocalStorageBackend; `ProviderKeysStore` mirrors `pi.key.<provider>` to localStorage (fast tier) |
@@ -194,6 +195,7 @@ pi's file and is not read here); `.pi/auth.json` etc. stay
 | `PI_WEB_MEDIA_CACHE_MB` | `64` | in-memory read cache in front of the media disk store |
 | `PI_WEB_DATA_REDUCTION_DEBUG` | off | `1` logs one `[data-reduction]` line per block (modes · forwarded · dropped bytes · flushes) |
 | `PI_WEB_MODEL_DISCOVERY_MS` | `1800000` | provider `/models` refresh interval; last-known-good ids survive errors/empty/shorter responses; overlapping runs are skipped |
+| `PI_WEB_LLM_CONCURRENCY` | `2` | global cap on in-flight LLM calls across all sessions/peers (`0` = unlimited); bounds retry storms against shared-router admission queues (NVIDIA `queue max_wait_ms` 503s) |
 | `PI_WEB_TERM_COLS` / `PI_WEB_TERM_LINES` | `110` / `32` | terminal grid (stty in the pty tier, `COLUMNS`/`LINES` in the pipe tier) |
 | `PI_WEB_TERM_BRIDGE` | auto | `conhost` forces Windows ConPTY, `0`/`pipes` forces the pipe tier, a path uses that exe as an msys-pty bridge; unset → auto-provision msys2 `script.exe` into `data/bin/script/` (sha256-pinned, proven by running it) |
 | `PI_WEB_TERM_ORIGIN` | auto | extra `host[:port]` names for the GLOBAL Host/Origin allowlist (every `/api/*` route and all three WS endpoints). Exact `host:port` matching — a TLS reverse proxy needs its public form (`name:443`). Localhost, `os.hostname()` and interface IPs are always allowed |

@@ -139,7 +139,7 @@ const serializeConversation = (messages) => {
 };
 
 export class AgentHub {
-	constructor({ modelsStore, getAuth, persist, broadcast, getTools, getSystemPrompt, defaultModelId, onRuntimeChange, loadMessages, summarize, backupMirror, versions, mediaDir, getRoles, peerLimits, arena }) {
+	constructor({ modelsStore, getAuth, persist, broadcast, getTools, getSystemPrompt, defaultModelId, onRuntimeChange, loadMessages, summarize, backupMirror, versions, mediaDir, getRoles, peerLimits, arena, llmConcurrency }) {
 		this.modelsStore = modelsStore;
 		this.getAuth = getAuth;
 		this.persist = persist; // async (id, data, metadata) — worker store (atomic)
@@ -205,6 +205,22 @@ export class AgentHub {
 		// their 503s never retried. The client still pushes its preference on every attach and
 		// overrides this.
 		this.autoRetry = { enabled: true, ...AUTO_RETRY_DEFAULTS };
+		// GLOBAL in-flight LLM cap (arena guidance 2026-12-06 on NVIDIA `queue max_wait_ms`
+		// 503s): concurrent sessions retrying in lockstep keep the router queue pegged at its
+		// 15s admission cap. Per-session runs are already serialized by promptLock; this
+		// semaphore bounds ACROSS sessions/peers. Default 2; <=0 = unlimited.
+		this.llmConcurrency = Math.max(0, Math.floor(Number(llmConcurrency ?? process.env.PI_WEB_LLM_CONCURRENCY ?? 2) || 0));
+		this._llmInFlight = 0;
+		this._llmWaiters = [];
+	}
+
+	/** Run one LLM call under the global in-flight cap. */
+	async _withLlmSlot(fn) {
+		if (this.llmConcurrency <= 0) return fn();
+		while (this._llmInFlight >= this.llmConcurrency) await new Promise((r) => this._llmWaiters.push(r));
+		this._llmInFlight++;
+		try { return await fn(); }
+		finally { this._llmInFlight--; this._llmWaiters.shift()?.(); }
 	}
 
 	_getModel(modelId) {
@@ -935,7 +951,7 @@ export class AgentHub {
 				}
 				break; // only the last assistant message
 			}
-			await entry.agent.prompt(content, images);
+			await this._withLlmSlot(() => entry.agent.prompt(content, images));
 			return { accepted: true, queued: false };
 		};
 		const next = prev.then(run, run);
@@ -1171,7 +1187,7 @@ export class AgentHub {
 			entry.runtime = { ...entry.runtime, status: "running", startedAt: Date.now(), turn: 0, currentTool: null, lastText: reason === "auto" ? "retrying…" : "retrying…", pendingPrompts: entry.pendingPrompt ? 1 : 0 };
 			this.emitRuntime(sessionId);
 			if (canContinue) {
-				await entry.agent.continue();
+				await this._withLlmSlot(() => entry.agent.continue());
 				return { ok: true, mode: "continue", dropped };
 			}
 			// fallback (the tail is an assistant message): re-send the last user turn —
@@ -1186,7 +1202,7 @@ export class AgentHub {
 			const { images, missing } = this.hydrateImages(Array.isArray(u.content) ? u.content.filter((b) => b?.type === "image") : []);
 			if (missing.length) console.warn(`[agent-hub] retry ${sessionId.slice(0, 8)}: ${missing.length} image(s) have no bytes — resending without them`);
 			entry.agent.state.messages = msgs.slice(0, uIdx);
-			await entry.agent.prompt(text, images.length ? images : undefined);
+			await this._withLlmSlot(() => entry.agent.prompt(text, images.length ? images : undefined));
 			return { ok: true, mode: "resend", dropped };
 		};
 		const prev = entry.promptLock || Promise.resolve();
@@ -1840,7 +1856,7 @@ export class AgentHub {
 			const previousSummary = prevIdx >= 0 ? prevText(msgs[prevIdx]) : "";
 			let backupPath = null;
 			if (this.backupMirror) { try { backupPath = await this.backupMirror(sessionId); } catch { /* best-effort */ } }
-			const summary = await this.summarize({ model: entry.agent.state.model, serialized, previousSummary, signal });
+			const summary = await this._withLlmSlot(() => this.summarize({ model: entry.agent.state.model, serialized, previousSummary, signal }));
 			if (!summary || !String(summary).trim()) throw new Error("summarizer returned empty output");
 			const summaryMsg = { role: "user", isCompactionSummary: true, content: [{ type: "text", text: "## Conversation summary (auto-compacted)\n\n" + String(summary).trim() }], timestamp: Date.now() };
 			const keptMsgs = msgs.slice(cut).map((m) => { const c = { ...m }; if (Array.isArray(c.content)) c.content = JSON.parse(JSON.stringify(c.content)); return c; });

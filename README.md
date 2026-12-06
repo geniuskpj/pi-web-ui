@@ -145,6 +145,7 @@ Boot output prints the actual PID, exact stop commands and the daily log path
 | `PI_WEB_ORIGIN_GATE` | `auto` | host allowlist strictness: `auto` · `strict` · `off` |
 | `PI_WEB_DEBUG` | off | verbose server logging |
 | `PI_WEB_SHUTDOWN_TIMEOUT_MS` | `15000` | whole-shutdown watchdog (1–120s) |
+| `PI_WEB_LLM_CONCURRENCY` | `2` | max in-flight LLM calls across sessions (`0` = unlimited); avoids shared-router queue 503s |
 
 Full table: [`docs/architecture.md`](docs/architecture.md) §Environment.
 

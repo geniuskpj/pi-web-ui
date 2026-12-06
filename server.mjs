@@ -2184,6 +2184,10 @@ function socketId(ws) {
 const agentHub = new AgentHub({
 	modelsStore: piModelsStore,
 	getAuth: () => providerKeyMap(),
+	// global in-flight LLM cap (default 2, PI_WEB_LLM_CONCURRENCY=0 disables): the shared
+	// NVIDIA catalog drops requests at admission with 503 "queue max_wait_ms limit reached"
+	// when too many sessions/retries are in flight at once — see lib/retry-policy.mjs
+	llmConcurrency: Number(process.env.PI_WEB_LLM_CONCURRENCY ?? 2),
 	persist: async (id, jsonl) => { await storeOp("put", { id, jsonl }); broadcastSessions().catch(() => {}); },
 	// THE delivery boundary: the only place in the app that is per-CONNECTION, which is why stream
 	// reduction (plan §2.3) lives here. A socket that never opted in keeps `__reducer.enabled ===
@@ -3106,7 +3110,7 @@ app.post("/api/agent/session/:id/peers/:peerId/:action", async (c) => {
 	try {
 		const id = c.req.param("id");
 		const action = c.req.param("action");
-		if (!["stop", "steer", "retry"].includes(action)) return c.json({ error: `unknown action "${action}"` }, 400);
+		if (!["stop", "steer", "extend", "retry"].includes(action)) return c.json({ error: `unknown action "${action}"` }, 400);
 		const body = await c.req.json().catch(() => ({}));
 		const r = await agentHub.controlPeer(id, c.req.param("peerId"), action, { text: body?.text, reason: body?.reason });
 		return c.json(r, r.ok ? 200 : 409);
