@@ -198,6 +198,13 @@ export class AgentHub {
 		this.sessions = new Map(); // sessionId -> entry
 		this.subscribers = new Map(); // sessionId -> Set<SSE callbacks> — stable fan-out, NEVER a broadcast swap
 		this.discarded = new Set(); // deleted session ids — persist skips them (no resurrection)
+		// AUTO-RETRY DEFAULT (2026-12-06): enabled with the default schedule from boot, NOT only
+		// after a WS client attaches and pushes set-auto-retry. REST prompts
+		// (POST /api/agent/prompt) and peer child sessions have no UI attach of their own, and
+		// `this.autoRetry` used to stay undefined — which the scheduler reads as DISABLED — so
+		// their 503s never retried. The client still pushes its preference on every attach and
+		// overrides this.
+		this.autoRetry = { enabled: true, ...AUTO_RETRY_DEFAULTS };
 	}
 
 	_getModel(modelId) {
@@ -679,6 +686,11 @@ export class AgentHub {
 			const r = await this.steer(childId, String(arg.text || ""));
 			return { ok: r?.accepted !== false, peer: this.peers.statusOf(parentId, peerId), reason: r?.reason || null };
 		}
+		if (action === "extend") {
+			if (!live) return { ok: false, reason: "this peer already finished — nothing to extend" };
+			const r = this.peers.extend(peerId, { reason: String(arg.reason || "the user approved +10 minutes") });
+			return { ok: r.ok, reason: r.reason || null, peer: r.peer || this.peers.statusOf(parentId, peerId), deadlineAt: r.deadlineAt || null, timeoutExtensions: r.timeoutExtensions ?? null };
+		}
 		if (action === "retry") {
 			if (this.peers.has(peerId)) return { ok: false, reason: "a live peer cannot be retried — stop it first (retry must never double the spend)" };
 			// in-flight latch (deepseek P2): a finished peer is not "live", so two clients could both retry
@@ -690,7 +702,7 @@ export class AgentHub {
 			const r = await this.retry(childId, { reason: "manual" });
 			return { ok: r?.ok !== false, reason: r?.reason || null, peer: this.peers.statusOf(parentId, peerId) };
 		}
-		return { ok: false, reason: `unknown peer action "${action}"` };
+		return { ok: false, reason: `unknown peer action "${action}" — use stop, steer, retry or extend` };
 	}
 
 	/**
@@ -1929,7 +1941,11 @@ export class AgentHub {
 			// settle to the TRUTHFUL terminal state (an errored run stays "error" —
 			// the alive dialog refuses Kill on error rows and colors them red)
 			const lastA = [...entry.agent.state.messages].reverse().find((m) => m.role === "assistant");
-			entry.runtime = { status: lastA?.stopReason === "error" ? "error" : "idle", startedAt: null, turn: 0, currentTool: null, lastText: null, pendingPrompts: entry.pendingPrompt ? 1 : 0 };
+			// errorMessage OR stopReason: the peer path already treats a bare errorMessage as a
+			// failure — the main path must too, or a provider error without stopReason "error"
+			// would never schedule an auto-retry (2026-12-06).
+			const failed = lastA?.stopReason === "error" || !!lastA?.errorMessage;
+			entry.runtime = { status: failed ? "error" : "idle", startedAt: null, turn: 0, currentTool: null, lastText: null, pendingPrompts: entry.pendingPrompt ? 1 : 0 };
 			try { this.emitRuntime(sessionId); } catch { /* sink must not break reads */ }
 			console.log(`[hub] runtime zombie settled: ${sessionId} (last stop=${lastA?.stopReason || "none"} — no agent_end ever fired)`);
 		}
@@ -1955,7 +1971,8 @@ export class AgentHub {
 	_settleRuntime(sessionId, entry, { lastText = null } = {}) {
 		if (entry.agent.state.isStreaming) entry.agent.state.isStreaming = false;
 		const lastA = [...entry.agent.state.messages].reverse().find((m) => m.role === "assistant");
-		const failed = lastA?.stopReason === "error";
+		// match the peer path: errorMessage alone marks a failed run (2026-12-06)
+		const failed = lastA?.stopReason === "error" || !!lastA?.errorMessage;
 		entry.runtime = { status: failed ? "error" : "idle", startedAt: null, turn: 0, currentTool: null, lastText, pendingPrompts: entry.pendingPrompt ? 1 : 0 };
 		this.emitRuntime(sessionId);
 		// the caller (agent_end) still needs these for the retry policy — one scan, one place

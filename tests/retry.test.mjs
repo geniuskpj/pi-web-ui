@@ -434,5 +434,39 @@ async function waitFor(fn, ms = 5000) {
 	hub.setAutoRetry({ enabled: false });
 }
 
+// --- 12) fresh hub auto-retries WITHOUT any WS set-auto-retry -------------------
+// Regression: the constructor used to leave autoRetry undefined, which the scheduler
+// reads as disabled — REST prompts (/api/agent/prompt) and peer child runs have no
+// UI attach, so their 503s never retried until some unrelated client attached.
+{
+	const { hub, faux } = makeHub();
+	check("fresh hub has auto-retry enabled with the default 5× 3/6/9/10/30s schedule",
+		hub.autoRetry?.enabled === true && hub.autoRetry?.attempts === 5 && hub.autoRetry?.delayMs === 3000 && hub.autoRetry?.maxDelayMs === 30000,
+		JSON.stringify(hub.autoRetry));
+	// no setAutoRetry call at all: simulate a REST-only run with one Kimi 503 then success
+	faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: KIMI_503 }), ok("recovered without any client attach")]);
+	const id = "retrytest00000000000noattach";
+	hub.getSession(id, { messages: [] });
+	await hub.prompt(id, "rest-style prompt");
+	const recovered = await waitFor(() => textOf(msgsOf(hub, id).at(-1)).includes("recovered without any client attach"), 9000);
+	check("503 auto-retries even when no client ever pushed retry settings", recovered && faux.state.callCount === 2, `calls=${faux.state.callCount}`);
+	hub.setAutoRetry({ enabled: false });
+}
+// --- 13) failure detection also accepts a bare errorMessage (no stopReason error) --
+{
+	const { hub } = makeHub();
+	const id = "retrytest000000000000errormsg";
+	hub.getSession(id, {
+		messages: [
+			{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: 0 },
+			{ role: "assistant", content: [{ type: "text", text: "" }], stopReason: "stop", errorMessage: KIMI_503, timestamp: 1 },
+		],
+	});
+	const entry = hub.sessions.get(id);
+	const { failed } = hub._settleRuntime(id, entry);
+	check("_settleRuntime treats a bare errorMessage as a failed run (matches the peer path)", failed === true);
+	check("a bare errorMessage is classified retryable", hub._isRetryableError({ errorMessage: KIMI_503 }) === true);
+}
+
 console.log(`\n[retry] ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

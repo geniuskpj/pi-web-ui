@@ -419,8 +419,11 @@ never duplicated. `dropped === 0` → `{ok:false, reason:"nothing to retry…"}`
 healthy turn); guarded by promptLock + idle/not-compacting. Versions are untouched, so an ✎ edit
 whose resubmit failed keeps its parked delta (`data/sessions/<id>.versions.jsonl`). WS
 `{type:"retry"}` → ack `{type:"retried"}` (the run streams as normal agent events, like prompt).
-`hub.setAutoRetry({enabled, attempts=5, delayMs=3000, maxDelayMs=30000})` — the client pushes
-its setting (`localStorage pi.autoRetry`, default ON) on every attach. `_maybeScheduleAutoRetry()`
+`hub.setAutoRetry({enabled, attempts=5, delayMs=3000, maxDelayMs=30000})` — the hub is
+constructed with this default ENABLED (2026-12-06 fix: it used to stay undefined = disabled
+until a WS client attached; REST prompts and peer child runs have no attach). The client
+still pushes its setting (`localStorage pi.autoRetry`, default ON) on every attach and
+overrides it. `_maybeScheduleAutoRetry()`
 runs from `agent_end` when `_isRetryableError(msg)` matches transient failures only
 (429/rate-limit/quota/overloaded, 5xx, ECONNRESET/ETIMEDOUT/"fetch failed"/socket hang up/…), NOT
 auth/context overflow. Default waits are **3s, 6s, 9s, 10s, 30s** (later attempts repeat 30s);
@@ -429,8 +432,9 @@ to 5 minutes. NVIDIA `max_wait_ms current=X limit=Y` is also treated as a provid
 Kimi K3.1 router example), even if the outer message omits a numeric 503. A dispatch `{ok:false}` or
 throw no longer kills the chain silently: it is logged and the next attempt is scheduled (stale chains
 after user actions are ignored). `entry.retryAttempts` caps the chain and resets on success/user action;
-runtime carries the actual countdown. Timers are cleared by abort/discard/shutdown/prompt/edit/manual
-retry. Tests: `tests/retry.test.mjs` (66 checks: exact Kimi overload messages, queue timing, dispatch recovery).
+runtime carries the actual countdown. Failure detection accepts `stopReason==="error"` OR a
+bare `errorMessage` (matching the peer path). Timers are cleared by abort/discard/shutdown/prompt/edit/manual
+retry. Tests: `tests/retry.test.mjs` (70 checks: exact Kimi overload messages, queue timing, dispatch recovery, no-attach default).
 
 
 Agent per session (**the DEFAULT chat path since 2026-10-21**); `getApiKey` reads `.pi/auth.json`
@@ -620,7 +624,9 @@ journal needs fixing, which is exactly the phantom-"running" bug the review foun
 |---|---|---|---|
 | snapshot | `{type:"peers"}` → `{peers, budget}` (also delivered right after `state` on attach) | `GET /api/agent/session/:id/peers` | `subagent({action:"status"})` |
 | stop / stop-all | `{type:"peer", action:"stop"\|"stop-all", peerId}` | `POST …/peers/:peerId/stop` | `subagent({action:"stop", all?})` |
+| extend | `{type:"peer", action:"extend", peerId}` | `POST …/peers/:peerId/extend` | `subagent({action:"extend", peerId})` — after a wall-clock alarm, adds +10m to the SAME live peer (warning at T-60s, deadline alarm keeps running for a 60s response window, unanswered deadline still times out) |
 | steer | `{type:"peer", action:"steer", peerId, text}` | `POST …/peers/:peerId/steer` | `subagent({action:"steer"})` |
+
 | retry | `{type:"peer", action:"retry", peerId}` | `POST …/peers/:peerId/retry` | `subagent({action:"retry"})` |
 
 Every verb maps to the SAME hub operation a session uses (`abort`/`steer`/`retry`) and is ACTOR-SCOPED:
