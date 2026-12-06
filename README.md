@@ -108,6 +108,7 @@ Boot output prints the actual PID, exact stop commands and the daily log path
 - The picker lists only providers you can run: entries in `.pi/models.json` or keys in `.pi/auth.json`.
 - Models come from the pi-ai catalog, pi's `models-store.json`, your `models.json` and the provider's own `/models` (boot + periodic refresh). Discoveries accumulate as last-known-good: transient failures or shorter responses do not make models disappear, and stale config responses cannot overwrite newer ones.
 - Keyless OpenAI-compatible endpoints work as-is, so local llama.cpp/vLLM/Ollama servers need no credentials.
+- Google Gemini defaults to Google's OpenAI-compatible endpoint (`https://generativelanguage.googleapis.com/v1beta/openai`), so the real `@google/genai` SDK is not needed; its intentional CJS stub remains inert.
 
 **Subagents**
 - The main agent can delegate to a **peer**: a child agent with its own role prompt (`reviewer`, `oracle`,

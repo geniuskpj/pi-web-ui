@@ -153,6 +153,17 @@ const builtin = (name) => (name === "google" ? [model("gemini-3-pro"), model("ge
 	check("B3 colliding id resolves to the provider WITH a key (google), not github-copilot", resolved?.provider === "google", resolved?.provider);
 	check("B3 explicit provider preference wins too", hub._getModel("gemini-3.8-flash", "github-copilot")?.provider === "github-copilot");
 	check("B3 hub key resolution then finds the google key", hub.getAuth().google === "AIza-test" && !hub.getAuth()["github-copilot"]);
+
+	const googleModel = both.providers.google.models.find((m) => m.id === "gemini-3.8-flash");
+	check("B4 google defaults to the OpenAI-compatible endpoint (no @google/genai needed)",
+		googleModel?.api === "openai-completions" && googleModel?.baseUrl === "https://generativelanguage.googleapis.com/v1beta/openai" && both.providers.google.baseUrl === "https://generativelanguage.googleapis.com/v1beta/openai");
+	const customGoogle = buildProviderCatalog({
+		modelsJson: { providers: { google: { api: "google-generative-ai", baseUrl: "https://custom.example/v1beta", models: [model("gemini-custom", { api: "google-generative-ai", baseUrl: "https://custom.example/v1beta" })] } } },
+		auth: { google: "k" }, builtinModels: () => [],
+	});
+	check("B4 explicit native api/baseUrl is preserved (not overridden)",
+		customGoogle.providers.google.models[0].api === "google-generative-ai" && customGoogle.providers.google.models[0].baseUrl === "https://custom.example/v1beta");
+	check("B4 other providers are untouched by the google rule", both.providers.google.models.every((m) => m.api === "openai-completions") && !both.providers.google.models.some((m) => m.api === "anthropic-messages"));
 }
 
 console.log(`\n[pi-catalog] ${passed} passed, ${failed} failed`);

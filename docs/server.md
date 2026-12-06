@@ -143,6 +143,13 @@ its model mid-refresh never sees a half-built catalog).
 | **`.pi/models.json`** | the user's file (`{providers:{name:{baseUrl,api,apiKey,models,modelOverrides}}}`) — the documented way to add a compatible endpoint; wins per model id, adds providers |
 | `.pi/auth.json` | providers the user merely logged into (catalog models fill in) |
 
+- **Google without the GenAI SDK (2026-12-06)**: unless `models.json` explicitly sets another `api`,
+  google models are normalized to `api: "openai-completions"` + `baseUrl:
+  "https://generativelanguage.googleapis.com/v1beta/openai"`. This is Google's documented OpenAI
+  compatibility endpoint (`aistudio.google.com/docs/openai`), so pi-ai's existing OpenAI client handles
+  auth/streaming/retries and the intentional CJS `@google/genai` stub is never constructed. An explicit
+  native `api: "google-generative-ai"` and custom `baseUrl` are preserved. Tests: `npm run test:catalog` §B4,
+  `npm run test:pikeys`.
 - **Blocked providers (2026-12-06)**: `PI_WEB_BLOCKED_PROVIDERS` (default `github-copilot`, `none` to disable)
   removes a provider from the catalog entirely — picker AND hub map. github-copilot's `models-store.json`
   cache entry carries model ids that collide with other providers (e.g. `gemini-3.8-flash`,
