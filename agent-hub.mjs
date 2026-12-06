@@ -223,12 +223,22 @@ export class AgentHub {
 		finally { this._llmInFlight--; this._llmWaiters.shift()?.(); }
 	}
 
-	_getModel(modelId) {
+	// Resolve a model id to a concrete model object. The SAME id can exist under several
+	// providers (pi's models-store cache is one source of collisions, e.g. gemini ids under
+	// github-copilot). Resolution order: explicit preferredProvider → the provider that
+	// actually has a credential (usable) → first hit. Without the usable check, picking a
+	// gemini model after adding a google key resolved to github-copilot and the run died
+	// with "No API key for provider: github-copilot" (2026-12-06).
+	_getModel(modelId, preferredProvider) {
+		const hits = [];
 		for (const p of Object.values(this.modelsStore)) {
 			const m = (p.models || []).find((x) => x.id === modelId);
-			if (m) return { ...m, provider: p.name || m.provider };
+			if (m) hits.push({ model: { ...m, provider: p.name || m.provider }, usable: !!p.apiKey });
 		}
-		return undefined;
+		if (!hits.length) return undefined;
+		const preferred = preferredProvider ? hits.find((h) => h.model.provider === preferredProvider) : null;
+		const chosen = preferred || hits.find((h) => h.usable) || hits[0];
+		return chosen.model;
 	}
 
 	_defaultModel() {
@@ -1259,9 +1269,9 @@ export class AgentHub {
 		}, grace).unref?.();
 	}
 
-	setModel(sessionId, modelId) {
+	setModel(sessionId, modelId, provider) {
 		const entry = this.getSession(sessionId);
-		const model = this._getModel(modelId);
+		const model = this._getModel(modelId, provider);
 		if (model) {
 			entry.agent.state.model = model;
 			entry.model = model;

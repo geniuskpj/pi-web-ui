@@ -146,6 +146,7 @@ Boot output prints the actual PID, exact stop commands and the daily log path
 | `PI_WEB_DEBUG` | off | verbose server logging |
 | `PI_WEB_SHUTDOWN_TIMEOUT_MS` | `15000` | whole-shutdown watchdog (1–120s) |
 | `PI_WEB_LLM_CONCURRENCY` | `2` | max in-flight LLM calls across sessions (`0` = unlimited); avoids shared-router queue 503s |
+| `PI_WEB_BLOCKED_PROVIDERS` | `github-copilot` | providers excluded from the catalog entirely (`none` = none blocked) |
 
 Full table: [`docs/architecture.md`](docs/architecture.md) §Environment.
 

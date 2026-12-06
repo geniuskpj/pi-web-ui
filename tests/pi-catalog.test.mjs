@@ -10,7 +10,8 @@
 //   so an endpoint that needs no credential was unusable.
 //
 // Usage: node tests/pi-catalog.test.mjs
-import { buildProviderCatalog, clientProviders, resolvedKeys, isKeylessKey, resolveModelsJsonKey, KEYLESS_PLACEHOLDER, providerUsable, unavailableProviders } from "../lib/pi-catalog.mjs";
+import { buildProviderCatalog, clientProviders, resolvedKeys, isKeylessKey, resolveModelsJsonKey, KEYLESS_PLACEHOLDER, providerUsable, unavailableProviders, blockedProvidersFromEnv } from "../lib/pi-catalog.mjs";
+import { AgentHub } from "../agent-hub.mjs";
 
 let passed = 0, failed = 0;
 const check = (name, ok, extra = "") => {
@@ -98,7 +99,9 @@ const builtin = (name) => (name === "google" ? [model("gemini-3-pro"), model("ge
 	const store = { nvidia: { models: [model("z-ai/glm-5.3")] }, openai: { models: [model("gpt-5")] }, "github-copilot": { models: [model("claude-fable-5")] }, google: { models: [] } };
 	const modelsJson = { providers: { nvidia: { baseUrl: "https://integrate.api.nvidia.com/v1", apiKey: "nvapi-literal", models: [{ id: "z-ai/glm-5.3" }] } } };
 	const auth = { nvidia: { type: "api_key", key: "nvapi-literal" } };
-	const { providers } = buildProviderCatalog({ store, modelsJson, auth, builtinModels: (n) => (n === "google" ? [model("gemini-3-pro")] : n === "nvidia" ? [model("catalog-only")] : []) });
+	// env disables the default blocklist here on purpose: this section pins the UNBLOCKED
+	// merge/visibility behavior (the blocklist itself is pinned in section B below)
+	const { providers } = buildProviderCatalog({ store, modelsJson, auth, builtinModels: (n) => (n === "google" ? [model("gemini-3-pro")] : n === "nvidia" ? [model("catalog-only")] : []), env: { PI_WEB_BLOCKED_PROVIDERS: "none" } });
 	const shown = clientProviders(providers, { onlyUsable: true });
 	check("U1 only the provider the user actually added is offered", shown.map((p) => p.name).join(",") === "nvidia", shown.map((p) => p.name).join(","));
 	check("U1 its models are still merged (models.json + cache + catalog)", shown[0].models.length >= 2);
@@ -122,6 +125,34 @@ const builtin = (name) => (name === "google" ? [model("gemini-3-pro"), model("ge
 	check("D1 null/garbage entries are skipped, not thrown", broken.names.length === 0, broken.names.join(","));
 	const noProviders = buildProviderCatalog({ modelsJson: { providers: null }, builtinModels: () => [] });
 	check("D1 models.json without a providers object is fine", noProviders.names.length === 0);
+}
+
+// ── B) blocked providers + colliding model ids (2026-12-06) ──────────────────
+// github-copilot sits in pi's models-store cache with gemini ids that also exist in the
+// google builtin catalog. It must be blocked by default, and even if present, a colliding
+// id must resolve to the provider that HAS a key.
+{
+	check("B1 github-copilot is blocked by default (env unset)", blockedProvidersFromEnv({}).has("github-copilot"));
+	check("B1 PI_WEB_BLOCKED_PROVIDERS=none disables the blocklist", blockedProvidersFromEnv({ PI_WEB_BLOCKED_PROVIDERS: "none" }).size === 0);
+	check("B1 a custom list replaces the default", [...blockedProvidersFromEnv({ PI_WEB_BLOCKED_PROVIDERS: "foo, Bar" })].join(",") === "foo,bar");
+
+	const store = { "github-copilot": { models: [model("gemini-3.8-flash")] } };
+	const auth = { google: "AIza-test" };
+	const both = buildProviderCatalog({ store, auth, builtinModels: (n) => (n === "google" ? [model("gemini-3.8-flash"), model("gemini-3-pro")] : []), env: {} });
+	check("B2 github-copilot vanishes entirely by default (not even the unavailable footer)",
+		!both.names.includes("github-copilot") && !unavailableProviders(both.providers).some((u) => u.name === "github-copilot"));
+	check("B2 google is usable and carries the colliding id", both.providers.google.apiKey === "AIza-test" && both.providers.google.models.some((m) => m.id === "gemini-3.8-flash"));
+
+	const unblocked = buildProviderCatalog({ store, auth, builtinModels: (n) => (n === "google" ? [model("gemini-3.8-flash")] : []), env: { PI_WEB_BLOCKED_PROVIDERS: "none" } });
+	const hub = new AgentHub({
+		modelsStore: unblocked.providers,
+		getAuth: () => resolvedKeys(unblocked.providers, auth),
+		persist: async () => {}, broadcast: () => {}, getTools: () => [],
+	});
+	const resolved = hub._getModel("gemini-3.8-flash");
+	check("B3 colliding id resolves to the provider WITH a key (google), not github-copilot", resolved?.provider === "google", resolved?.provider);
+	check("B3 explicit provider preference wins too", hub._getModel("gemini-3.8-flash", "github-copilot")?.provider === "github-copilot");
+	check("B3 hub key resolution then finds the google key", hub.getAuth().google === "AIza-test" && !hub.getAuth()["github-copilot"]);
 }
 
 console.log(`\n[pi-catalog] ${passed} passed, ${failed} failed`);

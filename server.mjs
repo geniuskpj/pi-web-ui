@@ -178,7 +178,7 @@ function buildCatalog() {
 		modelsJson: readJsonTolerant("models.json") || {},
 		auth: readJsonSafe("auth.json") || {},
 		builtinModels: builtinModelsOf,
-		env: process.env,
+		env: process.env, // PI_WEB_BLOCKED_PROVIDERS (default: github-copilot) is read from here
 	});
 }
 
@@ -2819,8 +2819,11 @@ function agentConn(ws) {
 				}
 				case "set-model": {
 					if (!currentSession) break;
-					const ok = agentHub.setModel(currentSession, String(m.modelId || ""));
-					safeSend(ws, { type: "model-set", ok, modelId: m.modelId });
+					// provider travels with the id: the same model id can exist under several
+					// providers (models-store collisions) — the hub prefers it, then falls back
+					// to the provider that has a key
+					const ok = agentHub.setModel(currentSession, String(m.modelId || ""), m.provider ? String(m.provider) : undefined);
+					safeSend(ws, { type: "model-set", ok, modelId: m.modelId, provider: m.provider ? String(m.provider) : undefined });
 					break;
 				}
 				case "set-thinking": {
@@ -2871,7 +2874,7 @@ app.post("/api/agent/abort", async (c) => {
 app.post("/api/agent/model", async (c) => {
 	try {
 		const body = await c.req.json();
-		const ok = agentHub.setModel(String(body?.sessionId || ""), String(body?.modelId || ""));
+		const ok = agentHub.setModel(String(body?.sessionId || ""), String(body?.modelId || ""), body?.provider ? String(body.provider) : undefined);
 		return c.json({ ok });
 	} catch (err) { return c.json({ error: err.message }, 500); }
 });

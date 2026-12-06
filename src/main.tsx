@@ -592,7 +592,7 @@ function App() {
 	const applyModel = (model: any) => {
 		if (!agent) return;
 		agent.state.model = model;
-		agent.setModel?.(model.id); // server-side agent: propagate to the hub
+		agent.setModel?.(model.id, model.provider); // server-side agent: propagate id + provider to the hub (ids can collide across providers)
 		saveLastModel(model);
 		localStorage.setItem("pi.lastThinkingLevel", String(agent.state.thinkingLevel ?? "high"));
 		notify();

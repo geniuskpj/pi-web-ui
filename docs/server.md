@@ -143,6 +143,14 @@ its model mid-refresh never sees a half-built catalog).
 | **`.pi/models.json`** | the user's file (`{providers:{name:{baseUrl,api,apiKey,models,modelOverrides}}}`) — the documented way to add a compatible endpoint; wins per model id, adds providers |
 | `.pi/auth.json` | providers the user merely logged into (catalog models fill in) |
 
+- **Blocked providers (2026-12-06)**: `PI_WEB_BLOCKED_PROVIDERS` (default `github-copilot`, `none` to disable)
+  removes a provider from the catalog entirely — picker AND hub map. github-copilot's `models-store.json`
+  cache entry carries model ids that collide with other providers (e.g. `gemini-3.8-flash`,
+  `gemini-4-argon` also exist under google), and it needs billing — resolving such an id to it produced
+  `No API key for provider: github-copilot`. `AgentHub._getModel(id, provider?)` additionally prefers an
+  explicit provider, then the provider that actually has a key, so colliding ids resolve to the usable one;
+  the client sends `provider` with `set-model` (`proxy-agent.setModel(modelId, provider)`). Tests: `npm run test:catalog` §B.
+
 - **Per model id, never per provider list**: a user entry replaces the same id; the store's other models
   survive. A provider whose models are empty everywhere is dropped (it was the “provider with an empty
   list” bug — e.g. a store entry for `google` with zero cached models, which now shows the 24 builtin

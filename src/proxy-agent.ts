@@ -186,7 +186,7 @@ export class ProxyAgent {
 	}
 
 	/** Control ONE peer. The reply (`peer-result`) refreshes the list; nothing is applied optimistically. */
-	controlPeer(action: "stop" | "steer" | "retry", peerId: string, text?: string): void {
+	controlPeer(action: "stop" | "steer" | "extend" | "retry", peerId: string, text?: string): void {
 		this.sendMsg({ type: "peer", id: makeId(), action, peerId, ...(text ? { text } : {}) });
 	}
 
@@ -827,7 +827,7 @@ export class ProxyAgent {
 		this.notifyListeners({ type: "abort-confirmed" });
 	}
 
-	setModel(modelId: string): void { this.sendMsg({ type: "set-model", modelId }); }
+	setModel(modelId: string, provider?: string): void { this.sendMsg({ type: "set-model", modelId, ...(provider ? { provider } : {}) }); }
 	setThinkingLevel(level: string): void { this.sendMsg({ type: "set-thinking", level }); }
 
 	waitForIdle(): Promise<void> {
