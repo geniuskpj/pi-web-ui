@@ -1,6 +1,6 @@
 # Client — main.tsx, chat.tsx, storage, sync, connectivity
 
-> Updated 2026-10-28 · See also: [architecture.md](architecture.md) (data flows, trust model) ·
+> Updated 2026-11-21 · See also: [architecture.md](architecture.md) (data flows, trust model) ·
 [server.md](server.md) (exec bridge, /ws/sync hub) · [terminal.md](terminal.md) (command bridge consumer)
 
 Covers `src/main.tsx`, `src/ui/chat.tsx`, `src/storage.ts`, `src/local-storage-backend.js`,
@@ -61,6 +61,13 @@ Covers `src/main.tsx`, `src/ui/chat.tsx`, `src/storage.ts`, `src/local-storage-b
 - Final messages (`state.messages`) render text as **markdown** (`renderMarkdownCached` — exact-string
   memo, Map reset at 500 entries); the in-flight `state.streamingMessage` renders **plain text** (never
   mark per-delta). Always render FROM STATE — no delta appends, no clears on `message_end`.
+- Sent text-file attachments start **collapsed** (`src/ui/file-attachments.ts` +
+  `FileAttachmentDetails`): ordinary prompt text stays visible, while each complete `--- file: … ---`
+  fenced block becomes a closed `<details>` with 📄 filename + line count. Expanding shows the exact
+  attached contents (bounded scroll), and **↗ open file** opens the workspace explorer. The shared
+  `inlineTextAttachments()` serializer keeps the agent payload and inline editor verbatim;
+  `splitFileAttachments()` changes the VIEW only and leaves malformed/marker-like prose untouched.
+  Test: `npm run test:attachments`.
 - Thinking parts → collapsible `<details>` (open while streaming), plain text.
 - Tool rows keyed by `toolCall.id` (never index); results matched via a `toolCallId → toolResult` map;
   running rows show UI-only partials (cap 4096 chars) replaced-not-concatenated; orphans (no result
@@ -98,8 +105,9 @@ Covers `src/main.tsx`, `src/ui/chat.tsx`, `src/storage.ts`, `src/local-storage-b
 - Composer: Enter=send / Shift+Enter=newline, IME-safe (isComposing/229), draft persisted
   (`pi.web.draft`), auto-grow ≤200px, Send↔Stop with text labels, `sending` ref + a ≤1s busy-wait for
   `isStreaming` as the double-send guard. Attachments: text files inlined as fenced blocks with a fence
-  longer than any inner backtick run + `--- file: path ---` markers (chips re-open the explorer);
-  images via the `images` param (MIME allowlist png/jpeg/gif/webp, 8MB cap, max 4; text max 6); empty
+  longer than any inner backtick run + `--- file: path ---` markers (collapsed in the sent bubble;
+  **↗ open file** re-opens the explorer); images via the `images` param (MIME allowlist
+  png/jpeg/gif/webp, 8MB cap, max 4; text max 6); empty
   text + images → single space (Anthropic rejects empty text blocks); failed sends restore draft AND
   attachments.
 - Usage bar: last-call context % (prefers `usage.totalTokens`, else the 4-way sum; labeled "last-call"
@@ -377,6 +385,13 @@ Full analysis in `pr-idb.md`.
 - `ProviderKeysStore`: localStorage `pi.key.<provider>` is the CANONICAL fast tier (get/has read it
   first; set/delete mirror it; list() unions both sources). Rationale: the IDB key read hung on some
   devices; the pre-send key check must be instant.
+- **Settings → API keys now drive the SERVER catalog too (2026-12-06)**: typing a key (`add`/`replace`)
+  posts `POST /api/pi/key-set` (token-required) which writes `.pi/auth.json` atomically and refreshes
+  the provider catalog — so the provider and its models appear in the picker immediately (before, keys
+  were browser-only and the provider stayed "no key configured"). `remove` posts `POST /api/pi/key-remove`
+  and the provider drops out of the picker into the "hidden (no key)" footer. Both calls re-run
+  `fetchAndApplyConfig()` so the picker refreshes without a reload. The key is never logged or echoed
+  by the server.
 - `SessionsStore`: bodies in `sessions`, metadata in `sessions-metadata`; save/delete via the tx shim;
   `updateTitle` bumps `lastModified` in BOTH stores (re-sort + server sync).
 

@@ -149,7 +149,9 @@ refresh, `?session=` restore.
   accepted on `/ws/*` upgrades ONLY. Non-browser clients send no Origin and are unaffected.
 - **Always-token endpoints** (even from loopback, in any gate mode): `POST /api/exec/tool`,
   `GET /api/pi/keys` (EVERY provider key — the strongest secrets oracle) and `GET /api/ws/file`
-  (content). `POST /api/server/shutdown` is additionally **loopback + local-Host only** and validates
+  (content), and so are the key-mutation routes `POST /api/pi/key-set` / `POST /api/pi/key-remove`
+  (they write `.pi/auth.json` — the strongest secret file; the key is never logged or echoed).
+  `POST /api/server/shutdown` is additionally **loopback + local-Host only** and validates
   a present Origin in every gate mode. Content execution, secret reads and process control justify it:
   a drive-by page can send simple cross-origin POSTs (text/plain, no preflight) and DNS-rebinding can
   reach loopback — the token header is unforgeable cross-origin. Contrast (blanket gate only, i.e.

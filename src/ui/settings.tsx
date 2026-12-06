@@ -9,6 +9,7 @@ import type { Agent } from "@earendil-works/pi-agent-core";
 import type { Model } from "@earendil-works/pi-ai";
 import { useEffect, useState } from "preact/hooks";
 import { getAppStorage } from "../storage.js";
+import { fetchAndApplyConfig } from "../pi-import.js";
 import { enterSendsPref, turnsVisiblePref, setTurnsVisible, TURNS_VISIBLE_DEFAULT } from "./chat.js";
 import { getProxyUrlSync } from "./proxy-stream.js";
 import { retryServerAuth } from "../server-auth.js"; // re-probe after a token change (clears the banner)
@@ -104,6 +105,8 @@ export function SettingsDialog({
 			try {
 				setKeys(await getAppStorage().providerKeys.list());
 				setQuota(await getAppStorage().getQuotaInfo());
+				// providers the server catalog knows but cannot run yet (no key) — offer add/import
+				setImportable((((window as any).__PI_UNAVAILABLE || []) as Array<{ name: string }>).map((u) => u.name));
 			} catch {
 				/* noop */
 			}
@@ -155,18 +158,53 @@ export function SettingsDialog({
 			if (!d.key) return flash(`No key for "${provider}" on the server`);
 			await getAppStorage().providerKeys.set(provider, d.key); // mirrors pi.key.* fast tier
 			setKeys(await getAppStorage().providerKeys.list());
+			await fetchAndApplyConfig(); // refresh the picker from the server catalog
 			flash(`Key for "${provider}" imported`);
 		} catch {
 			flash("Import failed (server offline?)");
 		}
 	};
 
+	// A key typed here must reach the SERVER catalog too (user report 2026-12-06: keys were
+	// browser-only, so the provider stayed "no key configured" and its models never showed).
+	// The server writes it to .pi/auth.json (token-required) and refreshes the catalog; the
+	// browser copy remains the fast tier for direct/proxy calls.
 	const setKeyManual = async (provider: string) => {
-		const entered = window.prompt(`API key for "${provider}" (stored locally in your browser):`);
+		const entered = window.prompt(`API key for "${provider}" (saved on the server in .pi/auth.json and in this browser):`);
 		if (!entered?.trim()) return;
-		await getAppStorage().providerKeys.set(provider, entered.trim());
+		const key = entered.trim();
+		await getAppStorage().providerKeys.set(provider, key);
 		setKeys(await getAppStorage().providerKeys.list());
-		flash(`Key for "${provider}" saved`);
+		try {
+			const r = await fetch("/api/pi/key-set", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ provider, key }),
+			});
+			if (!r.ok) {
+				flash(`Saved in browser only — server rejected key-set (${r.status})`);
+				return;
+			}
+			await fetchAndApplyConfig(); // picker now shows this provider's models
+			flash(`Key for "${provider}" saved — provider enabled`);
+		} catch {
+			flash(`Key for "${provider}" saved in browser only (server offline?)`);
+		}
+	};
+
+	const removeKey = async (provider: string) => {
+		if (!window.confirm(`Remove the API key for "${provider}"? The provider leaves the model picker until a key is added again.`)) return;
+		await getAppStorage().providerKeys.delete(provider);
+		setKeys(await getAppStorage().providerKeys.list());
+		try {
+			await fetch("/api/pi/key-remove", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ provider }),
+			});
+		} catch { /* server offline — browser copy is gone either way */ }
+		await fetchAndApplyConfig(); // picker refreshes: provider moves to "hidden (no key)"
+		flash(`Key for "${provider}" removed`);
 	};
 
 	const model = agent?.state.model;
@@ -262,6 +300,9 @@ export function SettingsDialog({
 									<button class="pw-mini-btn" onClick={() => setKeyManual(k)}>
 										replace
 									</button>
+									<button class="pw-mini-btn" title="Remove this key (server + browser)" onClick={() => void removeKey(k)}>
+										remove
+									</button>
 								</div>
 							))}
 							{importable.map((p) => (
@@ -271,7 +312,7 @@ export function SettingsDialog({
 									<button class="pw-mini-btn" onClick={() => void importKey(p)} title="Import from the server's .pi/auth.json">
 										import
 									</button>
-									<button class="pw-mini-btn" onClick={() => void setKeyManual(p)}>
+									<button class="pw-mini-btn" onClick={() => void setKeyManual(p)} title="Type a key — saved to the server (.pi/auth.json) so the provider's models appear">
 										add
 									</button>
 								</div>

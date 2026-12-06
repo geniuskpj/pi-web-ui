@@ -1686,6 +1686,54 @@ app.post("/api/pi/key", async (c) => {
 	if (!key) return c.json({ error: `no key for "${provider}"` }, 404);
 	return c.json({ provider, key, keyless: piModelsStore[provider]?.keyless || undefined });
 });
+
+// --- set/remove a provider key in .pi/auth.json (Settings → API keys) ---------------
+// User report 2026-12-06: a key typed in the Settings pane was stored only in the BROWSER
+// (pi.key.<provider>); the server-side catalog (auth.json + models.json) never saw it, so the
+// provider stayed "no key configured" and its models never appeared in the picker. These two
+// endpoints make the server catalog follow the Settings pane. ALWAYS token-required (they
+// mutate the strongest secret file) — same rule as GET /api/pi/keys. The key is never logged
+// and never echoed back.
+const PROVIDER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+function writeAuthJson(auth) {
+	const file = path.join(PI_DIR, "auth.json");
+	const tmp = path.join(PI_DIR, `.auth-${process.pid}-${Date.now()}.tmp`);
+	fs.mkdirSync(PI_DIR, { recursive: true });
+	fs.writeFileSync(tmp, JSON.stringify(auth, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+	fs.renameSync(tmp, file); // atomic publish; never leave a half-written auth.json
+}
+app.post("/api/pi/key-set", async (c) => {
+	if (!tokenMatches(c.env?.incoming)) {
+		return c.json({ error: "unauthorized — /api/pi/key-set needs x-pi-web-token (see data/auth-token.txt)" }, 401);
+	}
+	const body = await c.req.json().catch(() => ({}));
+	const provider = String(body?.provider || "").trim();
+	const key = String(body?.key || "");
+	if (!PROVIDER_NAME_RE.test(provider)) return c.json({ error: "invalid provider name" }, 400);
+	if (!key || key.length > 4096) return c.json({ error: "key must be a non-empty string (≤4096 chars)" }, 400);
+	const auth = readJsonSafe("auth.json") || {};
+	auth[provider] = key; // plain-string form; pi accepts both string and {key}
+	writeAuthJson(auth);
+	refreshModelsStore();
+	void discoverProviderModels(`key-set:${provider}`); // fetch that provider's own /models too
+	console.log(`[pi] key set for provider "${provider}" (auth.json updated; catalog refreshed)`);
+	return c.json({ ok: true, provider, hasKey: true }); // NEVER echo the key
+});
+app.post("/api/pi/key-remove", async (c) => {
+	if (!tokenMatches(c.env?.incoming)) {
+		return c.json({ error: "unauthorized — /api/pi/key-remove needs x-pi-web-token (see data/auth-token.txt)" }, 401);
+	}
+	const body = await c.req.json().catch(() => ({}));
+	const provider = String(body?.provider || "").trim();
+	if (!PROVIDER_NAME_RE.test(provider)) return c.json({ error: "invalid provider name" }, 400);
+	const auth = readJsonSafe("auth.json") || {};
+	if (!Object.prototype.hasOwnProperty.call(auth, provider)) return c.json({ ok: true, provider, removed: false });
+	delete auth[provider]; // a models.json entry for the provider (if any) still stands
+	writeAuthJson(auth);
+	refreshModelsStore();
+	console.log(`[pi] key removed for provider "${provider}" (auth.json updated; catalog refreshed)`);
+	return c.json({ ok: true, provider, removed: true });
+});
 app.get("/api/debug/state", (c) => {
 	const origin = c.req.header("origin");
 	if (origin && origin !== new URL(c.req.url).origin) return c.json({ error: "forbidden" }, 403);

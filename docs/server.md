@@ -70,6 +70,8 @@ See [architecture.md](architecture.md) for the module map and trust-boundary sum
 | `GET /api/pi/system` | blanket | system-prompt resolution (below) |
 | `GET /api/pi/keys` | **always token** (2026-10-21) | **returns ALL resolved provider keys** (auth.json + models.json + keyless placeholders) — strongest secrets oracle; no client call path uses it |
 | `POST /api/pi/key` | blanket + env-TOKEN check | `{provider}` → `{provider, key, keyless?}`; **404 only when nothing resolves** — a models.json provider that needs no credential answers `{key:"none", keyless:true}` so the browser never prompts for one |
+| `POST /api/pi/key-set` | **always token** (2026-12-06) | `{provider, key}` → atomic write to `.pi/auth.json` (mode 0600, tmp+rename), `refreshModelsStore()` + provider `/models` discovery. Makes a Settings-typed key visible in the picker. Key is never logged/echoed; provider name validated (`[A-Za-z0-9._-]`), key ≤4096 chars |
+| `POST /api/pi/key-remove` | **always token** (2026-12-06) | `{provider}` → removes the auth.json entry (other entries preserved), catalog refresh; idempotent `removed:false` when absent. A models.json entry for the provider still stands |
 | `GET /api/sessions` | blanket | worker `list` (metadata only), 1s-cached (`listCached`) |
 | `POST /api/sessions` | blanket | returns a fresh `crypto.randomUUID()` (creates nothing) |
 | `GET /api/exec/tools` | blanket (+env-TOKEN if set) | tool defs minus `execute`; `stream:true` for bash |

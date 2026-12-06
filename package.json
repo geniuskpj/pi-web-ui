@@ -43,6 +43,7 @@
     "test:rgjson": "node tests/rg-json.test.mjs",
     "test:provmodels": "node tests/provider-models.test.mjs",
     "test:discovery": "node tests/provider-discovery-refresh.test.mjs",
+    "test:pikeys": "node tests/pi-keys.test.mjs",
     "test:keyless": "node tests/pi-catalog-keyless.e2e.mjs",
     "test:pty": "node tests/term-pty.test.mjs",
     "test:toolcall": "node tests/restore-toolcall.test.mjs",
@@ -64,7 +65,8 @@
     "test:forcekill": "node tests/force-kill.test.mjs",
     "test:stopstate": "node tests/stop-state.test.mjs",
     "test:arena": "node tests/arena-peer.test.mjs",
-    "test:imagedims": "node tests/image-dims.test.mjs"
+    "test:imagedims": "node tests/image-dims.test.mjs",
+    "test:attachments": "node tests/file-attachments.test.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.4.0",
