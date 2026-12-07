@@ -391,7 +391,9 @@ Full analysis in `pr-idb.md`.
   were browser-only and the provider stayed "no key configured"). `remove` posts `POST /api/pi/key-remove`
   and the provider drops out of the picker into the "hidden (no key)" footer. Both calls re-run
   `fetchAndApplyConfig()` so the picker refreshes without a reload. The key is never logged or echoed
-  by the server. Gemini calls then use Google's OpenAI-compatible endpoint, not the GenAI SDK stub.
+  by the server. Duplicate display names are collapsed client-side. Plain Gemini chat uses Google's
+  OpenAI-compatible endpoint; tool turns switch to native generateContent to preserve thoughtSignature
+  and avoid the 400 "missing thought_signature" error.
 - `SessionsStore`: bodies in `sessions`, metadata in `sessions-metadata`; save/delete via the tx shim;
   `updateTitle` bumps `lastModified` in BOTH stores (re-sort + server sync).
 

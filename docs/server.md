@@ -153,6 +153,12 @@ its model mid-refresh never sees a half-built catalog).
   Tests: `npm run test:catalog` §B4 + `npm run test:pikeys`; a minimal live `streamSimple()` call with
   `gemini-3.5-flash-lite` returned `OK` (2026-12-06). Note: Google separately returns 404 for
   `gemini-2.5-flash` (no longer available to new users) — choose a currently available model instead.
+- **Gemini tool calls (2026-12-06)**: `lib/google-generative.mjs` routes tool turns through native
+  `generateContent?key=…` instead of OpenAI compatibility. It preserves `thoughtSignature` on every
+  functionCall part and its matching functionResponse (native id lives inside `functionCall`). Plain
+  chat still uses the lighter OpenAI path. A live two-turn `get_time` loop returned a signature and
+  completed successfully. Picker output also deduplicates model ids/display names across catalog
+  sources while the hub retains aliases for resolution. Tests: `npm run test:google`, `npm run test:catalog`.
 - **Blocked providers (2026-12-06)**: `PI_WEB_BLOCKED_PROVIDERS` (default `github-copilot`, `none` to disable)
   removes a provider from the catalog entirely — picker AND hub map. github-copilot's `models-store.json`
   cache entry carries model ids that collide with other providers (e.g. `gemini-3.8-flash`,

@@ -39,6 +39,7 @@
     "test:gate": "node tests/display-gate.test.mjs",
     "test:catalog": "node tests/pi-catalog.test.mjs",
     "test:jsonlog": "node tests/tolerant-json-log.test.mjs",
+    "test:google": "node tests/google-generative.test.mjs",
     "test:search": "node tests/session-search.test.mjs",
     "test:rgjson": "node tests/rg-json.test.mjs",
     "test:provmodels": "node tests/provider-models.test.mjs",

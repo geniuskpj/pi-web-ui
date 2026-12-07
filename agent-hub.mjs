@@ -23,6 +23,7 @@ import { peerStarted, peerEnded, appendJournal, danglingSpawns, peerView, buildP
 // generic streamSimple dispatcher (routes on model.api) and auto-registers the
 // builtin api providers on import
 import { streamSimple } from "@earendil-works/pi-ai/compat";
+import { streamGoogle } from "./lib/google-generative.mjs";
 import { AUTO_RETRY_DEFAULTS, retryWaitMs } from "./lib/retry-policy.mjs";
 import crypto from "node:crypto";
 
@@ -260,7 +261,9 @@ export class AgentHub {
 			// an explicit model object (arena) wins over the catalog lookup; streamFn too
 			const model = modelObject || this._getModel(modelId) || this._defaultModel();
 			if (!model) throw new Error("no models available");
-			const effectiveStreamFn = streamFn || streamSimple;
+			// Google tool turns need native thought_signature round-tripping (see
+			// lib/google-generative.mjs); other providers keep the normal dispatcher.
+			const effectiveStreamFn = streamFn || (model.provider === "google" ? streamGoogle : streamSimple);
 			// remembered so a force-kill rebuild keeps the same backend (arena peers are the case that matters)
 			const rememberStreamFn = effectiveStreamFn;
 			// a PEER starts from its role's system prompt and its role's tool set — the two things that

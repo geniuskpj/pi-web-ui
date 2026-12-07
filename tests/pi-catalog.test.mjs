@@ -125,6 +125,13 @@ const builtin = (name) => (name === "google" ? [model("gemini-3-pro"), model("ge
 	check("D1 null/garbage entries are skipped, not thrown", broken.names.length === 0, broken.names.join(","));
 	const noProviders = buildProviderCatalog({ modelsJson: { providers: null }, builtinModels: () => [] });
 	check("D1 models.json without a providers object is fine", noProviders.names.length === 0);
+
+	const duplicateNames = buildProviderCatalog({
+		store: { google: { models: [model("gemini-flash", { name: "Gemini Flash" }), model("gemini-flash-latest", { name: "Gemini Flash" })] } },
+		auth: { google: "k" }, builtinModels: () => [],
+	});
+	check("D2 duplicate display names appear once in the picker", clientProviders(duplicateNames.providers)[0].models.length === 1);
+	check("D2 the hub still keeps aliases for resolution", duplicateNames.providers.google.models.length === 2);
 }
 
 // ── B) blocked providers + colliding model ids (2026-12-06) ──────────────────
