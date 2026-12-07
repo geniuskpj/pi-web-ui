@@ -42,6 +42,13 @@ const modelPart = history.find((m) => m.role === "model")?.parts[0];
 const responsePart = history.find((m) => m.role === "user" && m.parts[0].functionResponse)?.parts[0];
 check("outbound functionCall keeps thoughtSignature (native camelCase)", modelPart?.thoughtSignature === "sig-1", JSON.stringify(modelPart));
 check("functionResponse maps name/id/result", responsePart?.functionResponse?.name === "get_time" && responsePart?.functionResponse?.id === "call-1" && responsePart?.functionResponse?.response?.result === "12:00");
+const legacyPart = googleContents({ messages: [{ role: "assistant", content: [{ type: "toolCall", id: "old-1", name: "exa_search", arguments: {} }] }] })[0].parts[0];
+check("legacy unsigned tool calls use skip_thought_signature_validator", legacyPart?.thoughtSignature === "skip_thought_signature_validator", JSON.stringify(legacyPart));
+const nested = await run(
+	{ messages: [{ role: "user", content: [{ type: "text", text: "Call get_time." }] }], tools },
+	{ candidates: [{ content: { role: "model", parts: [{ functionCall: { name: "get_time", args: {}, id: "nested-1", thoughtSignature: "sig-nested" } }] }, finishReason: "STOP" }] },
+);
+check("nested functionCall signatures are preserved too", nested.final?.content?.[0]?.thoughtSignature === "sig-nested");
 
 const second = await run(
 	{ messages: [{ role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "get_time", arguments: {}, thoughtSignature: "sig-1" }] }, { role: "toolResult", toolCallId: "call-1", toolName: "get_time", content: [{ type: "text", text: "12:00" }] }], tools },

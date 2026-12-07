@@ -160,8 +160,12 @@ its model mid-refresh never sees a half-built catalog).
   completed successfully. Picker output also deduplicates model ids/display names across catalog
   sources while the hub retains aliases for resolution. `canonicalModelId()` strips the discovery
   `models/` prefix (so `models/gemini-x` and `gemini-x` merge); the native URL builder strips it again
-  defensively, preventing `GenerateContentRequest.model: unexpected model name format`. Tests:
-  `npm run test:google`, `npm run test:catalog`; live `models/gemini-3.5-flash-lite` returned `OK`.
+  defensively, preventing `GenerateContentRequest.model: unexpected model name format`. Legacy
+  unsigned tool calls (created before the adapter or transferred from another provider) use
+  Google's documented `skip_thought_signature_validator` fallback instead of hard-failing;
+  real signatures are still preserved whenever present. Tests: `npm run test:google`,
+  `npm run test:catalog`; live `models/gemini-3.5-flash-lite` and an unsigned `default_api:exa_search`
+  follow-up both succeeded.
 - **Blocked providers (2026-12-06)**: `PI_WEB_BLOCKED_PROVIDERS` (default `github-copilot`, `none` to disable)
   removes a provider from the catalog entirely — picker AND hub map. github-copilot's `models-store.json`
   cache entry carries model ids that collide with other providers (e.g. `gemini-3.8-flash`,
