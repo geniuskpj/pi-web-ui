@@ -158,7 +158,10 @@ its model mid-refresh never sees a half-built catalog).
   functionCall part and its matching functionResponse (native id lives inside `functionCall`). Plain
   chat still uses the lighter OpenAI path. A live two-turn `get_time` loop returned a signature and
   completed successfully. Picker output also deduplicates model ids/display names across catalog
-  sources while the hub retains aliases for resolution. Tests: `npm run test:google`, `npm run test:catalog`.
+  sources while the hub retains aliases for resolution. `canonicalModelId()` strips the discovery
+  `models/` prefix (so `models/gemini-x` and `gemini-x` merge); the native URL builder strips it again
+  defensively, preventing `GenerateContentRequest.model: unexpected model name format`. Tests:
+  `npm run test:google`, `npm run test:catalog`; live `models/gemini-3.5-flash-lite` returned `OK`.
 - **Blocked providers (2026-12-06)**: `PI_WEB_BLOCKED_PROVIDERS` (default `github-copilot`, `none` to disable)
   removes a provider from the catalog entirely — picker AND hub map. github-copilot's `models-store.json`
   cache entry carries model ids that collide with other providers (e.g. `gemini-3.8-flash`,

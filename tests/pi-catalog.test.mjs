@@ -10,7 +10,7 @@
 //   so an endpoint that needs no credential was unusable.
 //
 // Usage: node tests/pi-catalog.test.mjs
-import { buildProviderCatalog, clientProviders, resolvedKeys, isKeylessKey, resolveModelsJsonKey, KEYLESS_PLACEHOLDER, providerUsable, unavailableProviders, blockedProvidersFromEnv } from "../lib/pi-catalog.mjs";
+import { buildProviderCatalog, clientProviders, resolvedKeys, isKeylessKey, resolveModelsJsonKey, KEYLESS_PLACEHOLDER, providerUsable, unavailableProviders, blockedProvidersFromEnv, canonicalModelId } from "../lib/pi-catalog.mjs";
 import { AgentHub } from "../agent-hub.mjs";
 
 let passed = 0, failed = 0;
@@ -127,11 +127,12 @@ const builtin = (name) => (name === "google" ? [model("gemini-3-pro"), model("ge
 	check("D1 models.json without a providers object is fine", noProviders.names.length === 0);
 
 	const duplicateNames = buildProviderCatalog({
-		store: { google: { models: [model("gemini-flash", { name: "Gemini Flash" }), model("gemini-flash-latest", { name: "Gemini Flash" })] } },
+		store: { google: { models: [model("gemini-flash", { name: "Gemini Flash" }), model("gemini-flash-latest", { name: "Gemini Flash" }), model("models/gemini-flash", { name: "Gemini Flash" })] } },
 		auth: { google: "k" }, builtinModels: () => [],
 	});
 	check("D2 duplicate display names appear once in the picker", clientProviders(duplicateNames.providers)[0].models.length === 1);
 	check("D2 the hub still keeps aliases for resolution", duplicateNames.providers.google.models.length === 2);
+	check("D2 `models/` is canonicalized away", canonicalModelId("models/gemini-flash") === "gemini-flash" && !duplicateNames.providers.google.models.some((m) => m.id.startsWith("models/")));
 }
 
 // ── B) blocked providers + colliding model ids (2026-12-06) ──────────────────

@@ -6,7 +6,7 @@ const check = (name, ok, extra = "") => {
 	if (ok) { passed++; console.log(`  ✓ ${name}${extra ? " — " + extra : ""}`); }
 	else { failed++; console.error(`  ✗ ${name}${extra ? " — " + extra : ""}`); }
 };
-const model = { id: "gemini-3.5-flash-lite", api: "openai-completions", provider: "google", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" };
+const model = { id: "models/gemini-3.5-flash-lite", api: "openai-completions", provider: "google", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai" };
 const tools = [{ name: "get_time", description: "Get the current time", parameters: { type: "object", properties: {} } }];
 async function run(context, response) {
 	const calls = [];
@@ -28,6 +28,7 @@ const call = first.final?.content?.find((b) => b.type === "toolCall");
 check("native functionCall becomes a toolCall with its thoughtSignature", call?.thoughtSignature === "sig-1", JSON.stringify(call));
 check("native usage maps to pi usage", first.final?.usage?.input === 4 && first.final?.usage?.output === 2 && first.final?.usage?.totalTokens === 6);
 check("tools use parametersJsonSchema", first.calls[0].init.body.includes("parametersJsonSchema"));
+check("native URL strips the discovery `models/` prefix", first.calls[0].url.includes("/models/gemini-3.5-flash-lite:generateContent") && !first.calls[0].url.includes("/models/models/"));
 check("toolCall stopReason is toolUse", first.final?.stopReason === "toolUse");
 
 const history = googleContents({
