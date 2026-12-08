@@ -9,6 +9,7 @@
 import WebSocket from "ws";
 import { startScratchServer } from "./_scratch-server.mjs";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 let passed = 0, failed = 0;
@@ -17,8 +18,30 @@ const check = (name, ok, extra = "") => {
 	else { failed++; console.error(`  ✗ ${name}${extra ? " — " + extra : ""}`); }
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// GitHub-hosted runners can take several seconds to hydrate a cold worker/store or
+// finish a WS attach. Wait for the CONDITION (up to 20s), never a fixed 3–4s sleep.
+async function waitFor(fn, timeoutMs = 20000) {
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		if (await fn()) return true;
+		if (Date.now() >= deadline) return false;
+		await sleep(100);
+	}
+}
 
-const srv = await startScratchServer();
+// Do not depend on the runner's own providers: CI has no billing key, while a dev
+// machine may have several. A keyless OpenAI-compatible fixture keeps model lookup local.
+const piDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-peer-pi-"));
+fs.writeFileSync(path.join(piDir, "models.json"), JSON.stringify({
+	providers: {
+		test: {
+			api: "openai-completions",
+			apiKey: "none",
+			models: [{ id: "x", name: "Test model", api: "openai-completions" }],
+		},
+	},
+}));
+const srv = await startScratchServer({ env: { PI_DIR: piDir } });
 const H = { "x-pi-web-token": srv.token };
 const json = async (p, init = {}) => {
 	const r = await fetch(srv.url(p), { headers: H, ...init });
@@ -71,8 +94,12 @@ try {
 		!list.body.sessions.some((s) => s.id === PEER) && list.body.sessions.some((s) => s.id === USER));
 	const all = await json("/api/sessions?kind=all");
 	check("E3b …and ?kind=all includes them (the peer panel / debugging path)", all.body.sessions.some((s) => s.id === PEER));
-	const peerSession = await json(`/api/agent/session/${PEER}`);
-	check("E3c a peer is still reachable BY ID (that is how the panel opens it)", peerSession.status === 200 && peerSession.body?.exists !== undefined);
+	let peerSession;
+	const peerReachable = await waitFor(async () => {
+		peerSession = await json(`/api/agent/session/${PEER}`);
+		return peerSession.status === 200 && peerSession.body?.exists !== undefined;
+	});
+	check("E3c a peer is still reachable BY ID (that is how the panel opens it)", peerReachable, peerReachable ? "" : JSON.stringify(peerSession));
 
 	// ── the status/control routes ────────────────────────────────────────────
 	const peers = await json(`/api/agent/session/${USER}/peers`);
@@ -90,8 +117,8 @@ try {
 	ws.on("message", (raw) => { try { frames.push(JSON.parse(raw.toString())); } catch { /* ignore */ } });
 	await new Promise((res, rej) => { ws.on("open", res); ws.on("error", rej); });
 	ws.send(JSON.stringify({ type: "attach", sessionId: USER }));
-	for (let i = 0; i < 40 && !frames.some((f) => f.type === "state"); i++) await sleep(100);
-	check("E6 attach on a user session still works (no regression from the peer wiring)", frames.some((f) => f.type === "state"));
+	const attached = await waitFor(() => frames.some((f) => f.type === "state"));
+	check("E6 attach on a user session still works (no regression from the peer wiring)", attached, attached ? "" : JSON.stringify(frames.slice(-8)));
 	ws.send(JSON.stringify({ type: "peers", id: "q1" }));
 	for (let i = 0; i < 30 && !frames.some((f) => f.type === "peers" && f.id === "q1"); i++) await sleep(100);
 	const peersFrame = frames.find((f) => f.type === "peers" && f.id === "q1");
@@ -106,6 +133,7 @@ try {
 	ws.close();
 } finally {
 	await srv.stop?.().catch?.(() => {});
+	fs.rmSync(piDir, { recursive: true, force: true });
 }
 
 console.log(`\n[subagent-server e2e] ${passed} passed, ${failed} failed`);
