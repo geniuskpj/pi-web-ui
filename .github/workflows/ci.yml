@@ -109,3 +109,50 @@ jobs:
           npm run test:reduce
           npm run test:reduce-e2e
           npm run test:media-e2e
+
+  # Publish a compiled artifact ONLY after every matrix job is green, and only on a
+  # direct push to main/master (never on a pull request). The archive contains the
+  # built public/ bundle + the Node server/runtime, so npm ci && npm start runs it.
+  release:
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    permissions:
+      contents: write # required to create the GitHub Release + upload its asset
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: "Install and build the release bundle"
+        run: |
+          npm ci
+          npm run build
+
+      - name: "Package the compiled UI + Node runtime"
+        run: |
+          mkdir -p release
+          tar -czf release/pi-web-ui.tar.gz \
+            public \
+            lib \
+            server.mjs agent-hub.mjs terminal-hub.mjs session-worker.mjs session-id.mjs \
+            peer-supervisor.mjs peer-tools.mjs stop.mjs \
+            package.json package-lock.json README.md docs
+
+      - name: "Create GitHub Release and upload pi-web-ui.tar.gz"
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: pi web build ${{ github.run_number }}
+          body: |
+            Compiled pi web bundle and Node runtime for commit `${{ github.sha }}`.
+
+            All build-and-test matrix jobs passed on Ubuntu + Windows, Node 22 + 24.
+            Install with `npm ci`, then run `npm start`.
+          files: release/pi-web-ui.tar.gz
+          generate_release_notes: true
+          make_latest: true
+          fail_on_unmatched_files: true
