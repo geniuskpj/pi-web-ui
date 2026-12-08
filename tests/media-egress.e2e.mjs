@@ -12,6 +12,7 @@
 // Usage: node tests/media-egress.e2e.mjs
 import WebSocket from "ws";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { startScratchServer } from "./_scratch-server.mjs";
 import { isMediaHash } from "../lib/data-reduction.mjs";
@@ -46,7 +47,7 @@ const MESSAGES = [
  * session. That is exactly how this suite passed locally and failed in CI (2026-11-01): the seed wait was
  * "any `sessions` frame", which /ws/sync pushes on connect, before the server processes the put.
  */
-const waitFor = async (fn, { tries = 100, step = 100, what = "content" } = {}) => {
+const waitFor = async (fn, { tries = 200, step = 100, what = "content" } = {}) => {
 	let last = null;
 	for (let i = 0; i < tries; i++) {
 		last = await fn();
@@ -57,7 +58,19 @@ const waitFor = async (fn, { tries = 100, step = 100, what = "content" } = {}) =
 	return last;
 };
 
-const srv = await startScratchServer();
+// Do not resolve the seeded modelId through the runner's own providers: CI has no
+// billing key, and `_getModel("faux-1")` otherwise makes the session endpoint 500.
+const piDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-media-pi-"));
+fs.writeFileSync(path.join(piDir, "models.json"), JSON.stringify({
+	providers: {
+		test: {
+			api: "openai-completions",
+			apiKey: "none",
+			models: [{ id: "faux-1", name: "Test model", api: "openai-completions" }],
+		},
+	},
+}));
+const srv = await startScratchServer({ env: { PI_DIR: piDir } });
 const H = { "x-pi-web-token": srv.token };
 const json = async (path, init = {}) => {
 	const r = await fetch(srv.url(path), { headers: H, ...init });
@@ -188,7 +201,8 @@ try {
 	await new Promise((res, rej) => { ws2.on("open", res); ws2.on("error", rej); });
 	// the browser-retention device attaches: its choice rides the attach frame itself
 	ws2.send(JSON.stringify({ type: "attach", sessionId: SESSION2, tailFirst: false, imageRetention: "browser" }));
-	for (let i = 0; i < 40 && !frames2.some((f) => f.type === "state"); i++) await sleep(100);
+	const attached = await waitFor(() => ({ ok: frames2.some((f) => f.type === "state") }), { what: `WS attach for ${SESSION2}` });
+	if (!attached) check("E7 WS attach produced a state frame", false, JSON.stringify(frames2.slice(-6)));
 	await sleep(300);
 	// the WS ATTACH snapshot is an egress path too — it used to bypass redaction entirely (found by this
 	// check, 2026-10-31): image base64 travelled back to every device on attach and into its IDB cache
@@ -206,6 +220,7 @@ try {
 	sync2.close();
 } finally {
 	await srv.stop();
+	fs.rmSync(piDir, { recursive: true, force: true });
 }
 
 console.log(`\n[media-egress e2e] ${passed} passed, ${failed} failed`);
