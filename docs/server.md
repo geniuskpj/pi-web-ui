@@ -269,12 +269,15 @@ Common helpers:
 reading an 800KB photo as text turns base64 into ~120k tokens; it errors with a pointer to read_img.
 
 **read_img** (2026-12-12): the correct way to view an image. Downscales so the longest edge ≤ `maxEdge`
-(default 1568) using whatever is fastest on the host — Pillow (`python3`/`python`) → Windows
-System.Drawing via PowerShell → macOS `sips` → a pure-JS PNG codec (decode → box-resize → re-encode,
-`zlib` only) as the universal fallback — and returns a REAL image content block (JPEG q80, or PNG for
-PNGs) plus a one-line note ("2000x1200 → 1568x941, `native-resize`, ~1968 tokens"). `maxEdge`/`quality`
-optional. Header-only dimension sniffing (PNG/JPEG/GIF/WebP/BMP) needs no decode. ~120k → ~2k tokens.
-Test: `npm run test:read-img` (also asserts read_file refusal).
+(default **1568**, override with **`PI_WEB_READ_IMG_MAX_EDGE`**) using whatever is fastest on the host —
+Windows System.Drawing (PowerShell, built in) → macOS `sips` → a pure-JS PNG codec (decode → box-resize →
+re-encode, `zlib` only) as the universal fallback. No Python/pip, no npm packages. Returns a REAL image
+content block (JPEG q80, or PNG for PNGs) plus a one-line note ("2000x1200 → 1568x941, `native-resize`,
+~1968 tokens"). `maxEdge`/`quality` args; **turn resizing off with `PI_WEB_READ_IMG=0`** (or
+`resize:false` per call) — bytes then ship untouched (cheaper call, NOT cheaper tokens). Header-only
+dimension sniffing (PNG/JPEG/GIF/WebP/BMP) needs no decode. pi-ai itself only carries the *schema* for
+image resize (`model-schema.js` `ModelImageInputLimits`) — nothing in pi-ai/pi-agent-core actually
+decodes/resizes, which is why this tool does it server-side. ~120k → ~2k tokens. Test: `npm run test:read-img`.
 
 **write_file**: 2MB content cap, `createDirs` opt-in mkdir -p, ENOENT → actionable retry hint; runs
 inside the mutation queue.

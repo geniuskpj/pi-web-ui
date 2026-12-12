@@ -4,7 +4,7 @@
 import path from "node:path";
 import fs from "node:fs";
 import { startScratchServer, execTool, ROOT } from "./_scratch-server.mjs";
-import { encodePng, imageSize, decodePng, estimateTokens } from "../lib/image-read.mjs";
+import { encodePng, imageSize, decodePng, estimateTokens, imageResizeConfig, readImageForModel } from "../lib/image-read.mjs";
 
 let passed = 0, failed = 0;
 const check = (name, ok, extra = "") => {
@@ -52,6 +52,13 @@ try {
 	const viaRead = await execTool(srv, { path: imgPath }, "read_file");
 	const text = (viaRead.content || []).map((c) => c.text || "").join("\n");
 	check("read_file refuses images with a pointer to read_img", /read_img/.test(text) && /image/i.test(text), text.slice(0, 160));
+
+	// 3b) resize can be turned off (env) — bytes ship untouched
+	check("imageResizeConfig defaults to enabled with 1568px", imageResizeConfig({}).enabled === true && imageResizeConfig({}).maxEdge === 1568);
+	check("PI_WEB_READ_IMG=0 disables resizing", imageResizeConfig({ PI_WEB_READ_IMG: "0" }).enabled === false && imageResizeConfig({ PI_WEB_READ_IMG: "off" }).enabled === false);
+	check("PI_WEB_READ_IMG_MAX_EDGE overrides the edge", imageResizeConfig({ PI_WEB_READ_IMG_MAX_EDGE: "2048" }).maxEdge === 2048);
+	const noResize = readImageForModel(imgPath, { resize: false });
+	check("resize:false returns the original bytes (method original-resize-off)", noResize.method === "original-resize-off" && noResize.resizedBytes === noResize.originalBytes);
 
 	// 4) dimension sniffing: gif/bmp/webp headers
 	const gif = Buffer.alloc(16); gif.write("GIF89a", 0, "ascii"); gif.writeUInt16LE(320, 6); gif.writeUInt16LE(240, 8);

@@ -200,6 +200,8 @@ Precedence: exported shell env > `.env` next to `server.mjs` > built-in defaults
 | `PI_WEB_DATA_REDUCTION_DEBUG` | off | `1` logs one `[data-reduction]` line per block (modes · forwarded · dropped bytes · flushes) |
 | `PI_WEB_MODEL_DISCOVERY_MS` | `1800000` | provider `/models` refresh interval; last-known-good ids survive errors/empty/shorter responses; overlapping runs are skipped |
 | `PI_WEB_LLM_CONCURRENCY` | `2` | global cap on in-flight LLM calls across all sessions/peers (`0` = unlimited); bounds retry storms against shared-router admission queues (NVIDIA `queue max_wait_ms` 503s) |
+| `PI_WEB_READ_IMG` | on | `0` disables downscaling in the `read_img` tool (bytes ship untouched) |
+| `PI_WEB_READ_IMG_MAX_EDGE` | `1568` | longest edge (px) for `read_img` downscaling |
 | `PI_WEB_BLOCKED_PROVIDERS` | `github-copilot` | comma-separated providers excluded from the catalog entirely (picker + hub; not even the "hidden" footer). Default blocks github-copilot: pi's `models-store.json` cache carries colliding model ids under it (gemini-*) and it needs billing. `none`/`off`/empty disables |
 | `PI_WEB_TERM_COLS` / `PI_WEB_TERM_LINES` | `110` / `32` | terminal grid (stty in the pty tier, `COLUMNS`/`LINES` in the pipe tier) |
 | `PI_WEB_TERM_BRIDGE` | auto | `conhost` forces Windows ConPTY, `0`/`pipes` forces the pipe tier, a path uses that exe as an msys-pty bridge; unset → auto-provision msys2 `script.exe` into `data/bin/script/` (sha256-pinned, proven by running it) |
