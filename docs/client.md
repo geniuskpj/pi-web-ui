@@ -64,7 +64,8 @@ Covers `src/main.tsx`, `src/ui/chat.tsx`, `src/storage.ts`, `src/local-storage-b
 - Sent text-file attachments start **collapsed** (`src/ui/file-attachments.ts` +
   `FileAttachmentDetails`): ordinary prompt text stays visible, while each complete `--- file: … ---`
   fenced block becomes a closed `<details>` with 📄 filename + line count. Expanding shows the exact
-  attached contents (bounded scroll), and **↗ open file** opens the workspace explorer. The shared
+  attached contents (bounded scroll), and **the path is a button** (as is **↗ open file**) that opens the
+  workspace explorer at that file (`openFileViewer` → `file-picker` in view mode with `initialFile`). The shared
   `inlineTextAttachments()` serializer keeps the agent payload and inline editor verbatim;
   `splitFileAttachments()` changes the VIEW only and leaves malformed/marker-like prose untouched.
   Test: `npm run test:attachments`.
@@ -106,7 +107,7 @@ Covers `src/main.tsx`, `src/ui/chat.tsx`, `src/storage.ts`, `src/local-storage-b
   (`pi.web.draft`), auto-grow ≤200px, Send↔Stop with text labels, `sending` ref + a ≤1s busy-wait for
   `isStreaming` as the double-send guard. Attachments: text files inlined as fenced blocks with a fence
   longer than any inner backtick run + `--- file: path ---` markers (collapsed in the sent bubble;
-  **↗ open file** re-opens the explorer); images via the `images` param (MIME allowlist
+  clicking the path or **↗ open file** re-opens the explorer); images via the `images` param (MIME allowlist
   png/jpeg/gif/webp, 8MB cap, max 4; text max 6); empty
   text + images → single space (Anthropic rejects empty text blocks); failed sends restore draft AND
   attachments.
