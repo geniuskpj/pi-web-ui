@@ -27,6 +27,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import { Fragment } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+// file-attachments is imported below; useMemo memoizes the display parse per message text
 import type { SystemNotificationMessage } from "../llm.js";
 import { getAppStorage } from "../storage.js";
 import { looksLikeAuthError, createApiKeyResolver } from "./proxy-stream.js";
@@ -46,6 +47,7 @@ import type { Peer } from "./peer-store.js";
 // the browser half of the image policy: resize/re-encode per Settings → Data use, then upload the
 // BYTES and send a hash (no base64 up, none in the transcript, none in the session file)
 import { base64ToBlob, blobToBase64, encodeForModel, uploadImage } from "../image-encode.js";
+import { inlineTextAttachments, splitFileAttachments, type FileAttachmentSegment } from "./file-attachments.js";
 const ARG_PREVIEW_MAX = 160;
 const OUTPUT_TAIL_MAX = 2000;
 const PARTIAL_STORE_MAX = 4096; // cap UI-only partial strings (bash can stream MBs)
@@ -119,12 +121,43 @@ function formatUsage(u: AssistantMessage["usage"]): string {
 // ----------------------------------------------------------------------------
 // message components
 // ----------------------------------------------------------------------------
+function FileAttachmentDetails({ file, onOpenFile }: { file: FileAttachmentSegment; onOpenFile?: (path: string) => void }) {
+	const name = file.path.split(/[\\/]/).pop() || file.path;
+	const lines = file.content ? file.content.split(/\r\n|\r|\n/).length : 0;
+	return (
+		<details class="pw-user-attachment" data-file-path={file.path}>
+			<summary title={`${file.path} — click to show or hide the attached contents`}>
+				<span class="pw-user-attachment-chevron" aria-hidden="true">▸</span>
+				<span class="pw-user-attachment-icon" aria-hidden="true">📄</span>
+				<span class="pw-user-attachment-name">{name}</span>
+				<span class="pw-user-attachment-meta">{lines} {lines === 1 ? "line" : "lines"}</span>
+			</summary>
+			<div class="pw-user-attachment-body">
+				<div class="pw-user-attachment-toolbar">
+					{onOpenFile ? (
+						<button type="button" class="pw-user-attachment-path pw-user-attachment-path-btn" title={`View ${file.path} in the workspace`} onClick={() => onOpenFile(file.path)}>{file.path}</button>
+					) : (
+						<span class="pw-user-attachment-path" title={file.path}>{file.path}</span>
+					)}
+					{onOpenFile && (
+						<button type="button" class="pw-user-file" title={`View ${file.path} in the workspace`} onClick={() => onOpenFile(file.path)}>
+							↗ open file
+						</button>
+					)}
+				</div>
+				<pre class="pw-user-attachment-content"><code>{file.content || "(empty file)"}</code></pre>
+			</div>
+		</details>
+	);
+}
+
 function UserBubble({ message, onOpenFile, index, canMutate, onEditMessage, editing, onSaveEdit, onCancelEdit, dimmed }: { message: UserMessage; onOpenFile?: (path: string) => void; index?: number; canMutate?: boolean; onEditMessage?: (i: number) => void; editing?: boolean; onSaveEdit?: (i: number, text: string) => void; onCancelEdit?: () => void; dimmed?: boolean }) {
-	// attached workspace files render as clickable chips → open the explorer
-	// at that file (user request). Images have no path in ImageContent — text
-	// file chips only.
+	// The complete inline text still goes to the model and the inline editor. For display only,
+	// attached files become collapsed <details>; ordinary prompt segments stay visible.
 	const text = textOf(message.content);
-	const files = [...text.matchAll(/^--- file: (.+?) ---$/gm)].map((m) => m[1]);
+	// parse once per exact message text, not on every render of a large attachment bubble
+	const segments = useMemo(() => splitFileAttachments(text), [text]);
+	const hasFiles = segments.some((s) => s.type === "file");
 	// INLINE EDIT (llama.cpp-webui parity, user design 2026-10-23): ✎ turns THIS
 	// bubble into a textarea — nothing is sent, no version is made, until the
 	// user saves a DIFFERENT text ("Resubmit"). Esc/cancel reverts. Enter =
@@ -225,23 +258,20 @@ function UserBubble({ message, onOpenFile, index, canMutate, onEditMessage, edit
 					</div>
 				)}
 				<div
-					class={"pw-msg pw-user" + (pressed ? " pw-msg--pressed" : "")}
+					class={"pw-msg pw-user" + (hasFiles ? " pw-user-has-files" : "") + (pressed ? " pw-msg--pressed" : "")}
 					onPointerDown={onBubblePointerDown}
 					onPointerMove={onBubblePointerMove}
 					onPointerUp={onBubblePointerEnd}
 					onPointerCancel={onBubblePointerEnd}
 					onContextMenu={onBubbleContextMenu}
 				>
-					<div class="pw-text-plain">{text}</div>
-				{files.length > 0 && onOpenFile && (
-					<div class="pw-user-files">
-						{files.map((f) => (
-							<button key={f} type="button" class="pw-user-file" title={`View ${f}`} onClick={() => onOpenFile(f)}>
-								{f.split(/[\\/]/).pop()}
-							</button>
+					<div class="pw-user-content">
+						{segments.map((segment, i) => segment.type === "file" ? (
+							<FileAttachmentDetails key={`file:${i}`} file={segment} onOpenFile={onOpenFile} />
+						) : (
+							<div key={`text:${i}`} class="pw-text-plain">{segment.text}</div>
 						))}
 					</div>
-				)}
 				</div>
 				</>
 			)}
@@ -1883,8 +1913,6 @@ export function Editor({
 			}
 		}
 	};
-	const ext = (p: string) => (p.match(/\.([a-z0-9]+)$/i)?.[1] || "").toLowerCase();
-	const fenceLang = (p: string) => ({ ts: "ts", tsx: "tsx", js: "js", jsx: "jsx", py: "python", json: "json", md: "md", css: "css", html: "html", yml: "yaml", yaml: "yaml", sh: "bash", bat: "bat", sql: "sql", rs: "rust", go: "go", java: "java", c: "c", cpp: "cpp", cs: "csharp" } as Record<string, string>)[ext(p)] || "";
 	// recomputed per render (cheap matchMedia) — a settings change applies on the
 	// next keystroke without any event plumbing
 	const enterSends = computeEnterSends(enterSendsPref());
@@ -1944,14 +1972,10 @@ export function Editor({
 				}
 			}
 			setValue(""); // clear only once we know we can send
-			// inline text attachments as fenced blocks (fence length > any inner
-			// backtick run) + send images via the images param
-			let fullText = text;
-			for (const f of textFiles) {
-				const longest = Math.max(3, ...(f.content.match(/`{3,}/g) || [""]).map((s) => s.length));
-				const fence = "`".repeat(longest + 1);
-				fullText += `\n\n--- file: ${f.path} ---\n\n${fence}${fenceLang(f.path)}\n${f.content}\n${fence}`;
-			}
+			// inline text attachments as fenced blocks (fence length > any inner backtick run) +
+			// send images via the images param. The shared serializer pins the EXISTING wire format;
+			// UserBubble parses the same blocks for its collapsed display.
+			const fullText = inlineTextAttachments(text, textFiles);
 			// a hash is enough: the server owns the bytes (it hydrates them for the model), so the frame stays
 			// kilobytes instead of megabytes. `data` is the fallback when the upload did not go through.
 			// `hash`/`bytes` are WIRE fields (pi-agent-core's ImageContent has no hash) — the hub replaces them

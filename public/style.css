@@ -336,6 +336,8 @@ html.dark .pw-sessions-err {
 	background: var(--secondary, #f4f4f5);
 	border: 1px solid transparent;
 }
+.pw-user-has-files { width: 100%; }
+.pw-user-content { min-width: 0; }
 @media (max-width: 640px) {
 	.pw-user { max-width: 85%; }
 }
@@ -734,33 +736,118 @@ html.dark .pw-sessions-err {
 .pw-attach-link:hover {
 	color: var(--primary, #0066cc);
 }
-/* clickable file chips inside sent user messages */
-.pw-user-files {
-	display: flex;
-	flex-wrap: wrap;
-	gap: 4px;
+/* Text attachments in sent messages: only the 📄 summary is visible until expanded.
+	The body still contains the exact inline text, so Find can open it and editing loses nothing. */
+.pw-user-attachment {
+	width: 100%;
+	min-width: 0;
 	margin-top: 8px;
-	justify-content: flex-end;
+	overflow: hidden;
+	border: 1px solid color-mix(in srgb, var(--foreground, #111) 12%, transparent);
+	border-radius: 9px;
+	background: color-mix(in srgb, var(--background, #fff) 55%, transparent);
+}
+.pw-user-attachment:first-child { margin-top: 0; }
+.pw-user-attachment summary {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+	padding: 6px 8px;
+	cursor: pointer;
+	user-select: none;
+	list-style: none;
+}
+.pw-user-attachment summary::-webkit-details-marker { display: none; }
+.pw-user-attachment summary:hover { background: color-mix(in srgb, var(--foreground, #111) 6%, transparent); }
+.pw-user-attachment-chevron {
+	flex: none;
+	color: var(--muted-foreground, #888);
+	font-size: 11px;
+	transition: transform 0.15s;
+}
+.pw-user-attachment[open] .pw-user-attachment-chevron { transform: rotate(90deg); }
+.pw-user-attachment-icon { flex: none; font-size: 13px; line-height: 1; }
+.pw-user-attachment-name {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	text-align: left;
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-size: 11.5px;
+	font-weight: 600;
+}
+.pw-user-attachment-meta {
+	flex: none;
+	color: var(--muted-foreground, #888);
+	font-size: 10.5px;
+	white-space: nowrap;
+}
+.pw-user-attachment-body { border-top: 1px solid color-mix(in srgb, var(--foreground, #111) 10%, transparent); }
+.pw-user-attachment-toolbar {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 6px 8px 0;
+}
+.pw-user-attachment-path {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--muted-foreground, #888);
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-size: 10.5px;
+}
+.pw-user-attachment-path-btn {
+	appearance: none;
+	border: 0;
+	background: transparent;
+	padding: 0;
+	text-align: left;
+	cursor: pointer;
+}
+.pw-user-attachment-path-btn:hover {
+	color: var(--foreground, #111);
+	text-decoration: underline;
 }
 .pw-user-file {
 	appearance: none;
+	flex: none;
 	border: 0;
 	background: color-mix(in srgb, var(--foreground, #111) 8%, transparent);
 	color: var(--foreground, #111);
-	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 	font-size: 11px;
 	padding: 2px 8px;
 	border-radius: 6px;
 	cursor: pointer;
-	max-width: 220px;
-	overflow: hidden;
-	text-overflow: ellipsis;
 	white-space: nowrap;
 }
 .pw-user-file:hover {
 	text-decoration: underline;
 	background: color-mix(in srgb, var(--foreground, #111) 14%, transparent);
 }
+.pw-user-attachment-content {
+	max-width: 100%;
+	max-height: 320px;
+	margin: 6px 8px 8px;
+	padding: 8px 10px;
+	overflow: auto;
+	border: 1px solid var(--border, #e5e5e5);
+	border-radius: 6px;
+	background: var(--background, #fff);
+	color: var(--foreground, #111);
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	font-size: 11.5px;
+	line-height: 1.5;
+	white-space: pre;
+	word-break: normal;
+	overflow-wrap: normal;
+}
+.pw-user-attachment-content code { font: inherit; background: transparent; padding: 0; }
 
 /* generic pill */
 .pw-pill {
