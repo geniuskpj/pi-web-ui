@@ -75,8 +75,9 @@ import { imageMimeOf, imageSize, readImageForModel } from "./lib/image-read.mjs"
 
 // Minimal .env loader — optional, no dependency. `.env` next to server.mjs is read BEFORE any
 // config below is captured, so a machine without exported env vars can run the app by dropping a
-// `.env` file in the repo root (see .env.example). Existing process env ALWAYS wins; values are
-// NOT exported to child processes that were started before this ran (there are none here).
+// `.env` file in the repo root (see .env.example). Existing process env ALWAYS wins; values set
+// here ARE visible to later child processes spawned via spawn() (they inherit process.env), which
+// is intended — it is the same as exporting them.
 (function loadDotEnv() {
 	try {
 		const dir = path.dirname(fileURLToPath(import.meta.url));
