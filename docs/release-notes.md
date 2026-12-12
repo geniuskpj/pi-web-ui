@@ -54,21 +54,18 @@ npm start                  # build is already in the archive; no npm install nee
 - CI runs on Node 24 + 25; release job publishes `pi-web-ui.tar.gz` (UI + server + production
   `node_modules`) to a GitHub Release on every green push to `main`.
 
-## Uncommitted / in flight (NOT in this release)
+## Recently committed (not yet in a tagged release)
 
-These exist in the working tree but are **not** merged or released; listed so nobody ships or
-reviews them blind:
+The two most recent features — committed on `main` but ahead of the latest
+`build-*` tag — are:
 
-- **peer wall-clock extension** — `peer-supervisor.mjs` / `peer-tools.mjs`: a running peer now warns
-  at T-60s, escalates to "reached the deadline, still running" with a 60s response window, and
-  auto-extends by 10 minutes only if someone calls `subagent({action:"extend"})` (or the UI button).
-  Unanswered peers still time out. `+10 min` per extension, tracked as `timeoutExtensions`,
-  cancels via the existing abort path. Tests: `tests/peer-supervisor.test.mjs`, `tests/subagent.test.mjs`.
-- **collapsed file attachments** — `src/ui/file-attachments.ts` + `chat.tsx` + `style.css`:
-  text files attached to a prompt render in the bubble as closed `<details>` blocks (chevron + file
-  icon + line count) instead of a wall of text; the wire format to the model is unchanged.
+- **peer wall-clock extension** (`edcf9bf`) — a running peer warns at T-60s, escalates to
+  "reached the deadline, still running" with a 60s response window, and extends +10 minutes only
+  when `subagent({action:"extend"})` or the UI "+10m" button is used. Unanswered peers still time out;
+  tracked via `timeoutExtensions`. Tests: `tests/peer-supervisor.test.mjs`, `tests/subagent.test.mjs`.
+- **collapsed file attachments** (`88bf8d6`) — text files attached to a prompt render as closed
+  `<details>` blocks (chevron + icon + line count); clicking the path opens the file in the
+  workspace file viewer. The wire format sent to the model is unchanged.
   Tests: `tests/file-attachments.test.mjs`.
-- `src/ui/peer-store.ts` / `peers.tsx`: peer panel plumbing for the above (deadline display).
 
-Both features have `tests/` coverage but were not shipped in the last release; they land when
-reviewed and committed.
+Both ship the next time CI builds `main` (see above). Nothing remains uncommitted.

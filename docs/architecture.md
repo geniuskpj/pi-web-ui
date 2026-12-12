@@ -47,7 +47,7 @@ Browser (any device)                 Node server (:8787)
 | `lib/image-dims.mjs` | pixel size from an image HEADER alone (PNG/JPEG/GIF/WebP/BMP) — lets the composer apply the resolution cap without decoding |
 | `lib/peer-roles.mjs` | peer (subagent) roles: `.pi/agents/<role>.md` + frontmatter, the read-only tool floor, `toolsForRole` |
 | `lib/peer-lifecycle.mjs` | peer journal + `peerStatusOf()` (status survives a restart), budgets, the frozen tool-result schema |
-| `peer-supervisor.mjs` | peer lifecycle owner: child promises, abort tree, caps, heartbeat — no hub lock across a child run. **Uncommitted work-in-flight adds a wall-clock `extend` deadline (+10m) with a 60s warning and a 60s response grace** |
+| `peer-supervisor.mjs` | peer lifecycle owner: child promises, abort tree, caps, heartbeat — no hub lock across a child run. Wall clock has a T-60s warning + 60s response grace; `extend(+10m)` moves the deadline without pausing the child |
 | `peer-tools.mjs` | server wiring: role files from disk, per-session tool list, the bound `subagent` tool |
 | `src/image-encode.ts` | browser-side encode (`encodeForModel`: decide → capped decode → plan → webp/jpeg) + binary upload (`uploadImage`) |
 | `lib/display-gate.mjs` | which user turns a large session shows (seq-space gate) |
@@ -56,7 +56,7 @@ Browser (any device)                 Node server (:8787)
 | `vendor-wterm.mjs` | Downloads prebuilt `@wterm/dom`+`@wterm/core` npm tarballs, esbuild-bundles one ESM file into `public/vendor/wterm/` |
 | `src/main.tsx` | Boot: storage init, token-aware fetch/WS monkeypatch, system-prompt resolve, tools prefetch, Agent creation, session load/save/delete, App shell |
 | `src/ui/chat.tsx` | Message rendering (markdown after end, plain while streaming), tool rows keyed by toolCallId, UI-only partials map, composer/editor, attachments, usage bar |
-| `src/ui/file-attachments.ts` | **UNCOMMITTED work-in-flight**: collapse sent text-file attachments into an expandable block; keeps the agent payload unchanged |
+| `src/ui/file-attachments.ts` | shared serializer/parser for text-file wire format; sent attachments render as collapsed `<details>`; the path button opens the workspace file viewer |
 | `src/ui/terminal.tsx` | Terminal dock client: wterm lifecycle, WS JSON protocol, OSC 133/7 scanner, mobile entry bar, click-to-move, key strip |
 | `src/ui/file-picker.tsx` | Workspace explorer dialog: two panes, preview cache, multi-select batch attach |
 | `src/storage.ts` | Store classes over LocalStorageBackend; `ProviderKeysStore` mirrors `pi.key.<provider>` to localStorage (fast tier) |
