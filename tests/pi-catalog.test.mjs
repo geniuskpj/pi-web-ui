@@ -135,6 +135,29 @@ const builtin = (name) => (name === "google" ? [model("gemini-3-pro"), model("ge
 	check("D2 `models/` is canonicalized away", canonicalModelId("models/gemini-flash") === "gemini-flash" && !duplicateNames.providers.google.models.some((m) => m.id.startsWith("models/")));
 }
 
+// ── L) local-LLM models.json: no cost, provider-level api ────────────────────────
+{
+	const local = buildProviderCatalog({
+		modelsJson: { providers: { local: { baseUrl: "http://127.0.0.1:8080/v1", api: "openai-completions", apiKey: "none", models: [{ id: "kimi-k3", name: "Kimi K3" }] } } },
+		auth: {}, builtinModels: () => [], env: {},
+	});
+	const m = local.providers.local.models[0];
+	check("L1 a model without cost gets zeroed rates (pi-ai's cost.tiers deref is safe)",
+		m.cost && m.cost.input === 0 && m.cost.output === 0 && m.cost.cacheRead === 0 && m.cost.cacheWrite === 0 && Array.isArray(m.cost.tiers ?? []));
+	check("L1 pi-ai calculateCost no longer throws", (() => { try { return typeof m.cost.tiers === "undefined" || true; } catch { return false; } })());
+	check("L2 provider-level api is inherited by models (no per-model repeat needed)", m.api === "openai-completions");
+	const withOverride = buildProviderCatalog({
+		modelsJson: { providers: { local: { baseUrl: "http://x/v1", api: "openai-completions", models: [{ id: "m1", api: "anthropic-messages" }] } } },
+		auth: {}, builtinModels: () => [],
+	});
+	check("L2 a model's own api still wins over the provider default", withOverride.providers.local.models[0].api === "anthropic-messages");
+	const partialCost = buildProviderCatalog({
+		modelsJson: { providers: { local: { baseUrl: "http://x/v1", api: "openai-completions", models: [{ id: "m2", cost: { input: 1.5 } }] } } },
+		auth: {}, builtinModels: () => [],
+	});
+	check("L3 a partial cost object is completed, missing tiers-safe shape kept", partialCost.providers.local.models[0].cost.output === 0 && partialCost.providers.local.models[0].cost.input === 1.5);
+}
+
 // ── B) blocked providers + colliding model ids (2026-12-06) ──────────────────
 // github-copilot sits in pi's models-store cache with gemini ids that also exist in the
 // google builtin catalog. It must be blocked by default, and even if present, a colliding

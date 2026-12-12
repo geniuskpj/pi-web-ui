@@ -72,9 +72,28 @@ import { planRangeWindow } from "./lib/range-window.mjs";
 import { resolveSystemPrompt } from "./lib/system-prompt.mjs";
 import { removeServerInfo, serverInfoPath, writeServerInfo } from "./lib/server-info.mjs";
 
+// Minimal .env loader — optional, no dependency. `.env` next to server.mjs is read BEFORE any
+// config below is captured, so a machine without exported env vars can run the app by dropping a
+// `.env` file in the repo root (see .env.example). Existing process env ALWAYS wins; values are
+// NOT exported to child processes that were started before this ran (there are none here).
+(function loadDotEnv() {
+	try {
+		const dir = path.dirname(fileURLToPath(import.meta.url));
+		const raw = fs.readFileSync(path.join(dir, ".env"), "utf8");
+		for (const line of raw.split(/\r?\n/)) {
+			const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
+			if (!m || m[1].startsWith("#")) continue;
+			let v = m[2];
+			if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+			if (process.env[m[1]] === undefined) process.env[m[1]] = v;
+		}
+	} catch { /* no .env — defaults apply */ }
+})();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
-const PI_DIR = path.resolve(process.env.PI_DIR || "C:/pi-windows-x64/.pi");
+// PI_DIR defaults to ~/.pi (pi's own convention) so the app runs on any machine without
+// setting env vars; set PI_DIR (or .env) to override. Same for PI_WS → parent of PI_DIR.
+const PI_DIR = path.resolve(process.env.PI_DIR || path.join(os.homedir(), ".pi"));
 const DATA_DIR = path.resolve(process.env.PI_WEB_DATA_DIR || path.join(__dirname, "data"));
 const PORT = Number(process.env.PORT || process.env.PI_WEB_PORT || 8787);
 const HOST = process.env.HOST || process.env.PI_WEB_HOST || "0.0.0.0";

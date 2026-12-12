@@ -12,13 +12,16 @@ npm start              # start without rebuilding
 
 ## Setup
 
+Precedence: exported shell env > `.env` next to `server.mjs` > built-in defaults. The app runs with **no** env vars set. `.env.example` lists every knob.
+
+
 | What | Where | Default |
 |---|---|---|
 | keys, providers, models | `$PI_DIR/auth.json`, `$PI_DIR/models.json` | `~/.pi` |
 | workspace (bash cwd + fs root) | `$PI_WS` | parent of `PI_DIR` |
 | sessions, token, logs, images | `$PI_WEB_DATA_DIR` | `<repo>/data` |
 
-A provider you write yourself — `models.json`:
+A provider you write yourself — `models.json` (note `api` is inherited by every model; `cost` is optional and defaults to zero so local models need no prices):
 
 ```json
 { "providers": {
@@ -141,7 +144,7 @@ Boot output prints the actual PID, exact stop commands and the daily log path
 
 | Env | Default | Purpose |
 |---|---|---|
-| `PI_DIR` / `PI_WS` | `~/.pi` / its parent | pi config dir · workspace root |
+| `PI_DIR` / `PI_WS` | `~/.pi` / its parent | pi config dir · workspace root (override with `.env` — see `.env.example`; nothing needs to be exported) |
 | `PORT` / `HOST` | `8787` / `0.0.0.0` | listener |
 | `PI_WEB_TOKEN` | auto-generated | gate for `/api/*` + `/ws/*` from non-loopback peers |
 | `PI_WEB_ORIGIN_GATE` | `auto` | host allowlist strictness: `auto` · `strict` · `off` |

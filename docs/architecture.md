@@ -178,9 +178,11 @@ pi's file and is not read here); `.pi/auth.json` etc. stay
 
 ## Environment (all optional)
 
+Precedence: exported shell env > `.env` next to `server.mjs` > built-in defaults. The app runs with **no** env vars set. `.env.example` lists every knob.
+
 | Env | Default | Purpose |
 |---|---|---|
-| `PI_DIR` | `C:/pi-windows-x64/.pi` | pi config dir (`auth.json`, `models-store.json`, `models.json`, `extensions/`) |
+| `PI_DIR` | `~/.pi` | pi config dir (`auth.json`, `models-store.json`, `models.json`, `extensions/`). All `PI_*`/`PORT`/… vars may also come from a `.env` file next to `server.mjs` (see `.env.example`) |
 | `PI_WS` | parent of `PI_DIR` | workspace root — bash cwd + fs containment root |
 | `PI_WEB_DATA_DIR` | `<repo>/data` | sessions mirror, `auth-token.txt`, logs, media, pty bridge, ext-loader stage |
 | `PORT` / `PI_WEB_PORT` | `8787` | HTTP port |

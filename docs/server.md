@@ -6,6 +6,10 @@
 Covers `server.mjs`, `agent-hub.mjs`, `session-worker.mjs`, `session-id.mjs`.
 See [architecture.md](architecture.md) for the module map and trust-boundary summary.
 
+## Configuration & `.env`
+
+Precedence: exported shell env > `.env` next to `server.mjs` (parsed by a tiny built-in loader before any config is read; existing env wins; values are not exported to grandchildren) > built-in defaults. The app runs with **no** env vars set. `.env.example` documents every knob. `PI_DIR` now defaults to `~/.pi` on every platform (was a hardcoded `C:/pi-windows-x64/.pi`).
+
 ## Auth (`tokenMatches`, `authorized`, `isLoopback`)
 
 - `AUTH_TOKEN`: env `PI_WEB_TOKEN` → else `data/auth-token.txt` → else generate
@@ -140,7 +144,7 @@ its model mid-refresh never sees a half-built catalog).
 |---|---|
 | pi-ai builtin catalog (`getBuiltinModels`) | metadata baseline for every provider the user touches |
 | `.pi/models-store.json` | pi's own discovery CACHE (wins per model id) |
-| **`.pi/models.json`** | the user's file (`{providers:{name:{baseUrl,api,apiKey,models,modelOverrides}}}`) — the documented way to add a compatible endpoint; wins per model id, adds providers |
+| **`.pi/models.json`** | the user's file (`{providers:{name:{baseUrl,api,apiKey,models,modelOverrides}}}`) — the documented way to add a compatible endpoint; wins per model id, adds providers. A model's `api` defaults to the provider's `api` (repeat nothing per model); `cost` is optional and defaults to zeros (pi-ai's cost calculator dereferences `model.cost.tiers`, so a model with no cost used to crash with "Cannot read properties of undefined (reading 'tiers')") |
 | `.pi/auth.json` | providers the user merely logged into (catalog models fill in) |
 
 - **Google without the GenAI SDK (2026-12-06)**: unless `models.json` explicitly sets another `api`,

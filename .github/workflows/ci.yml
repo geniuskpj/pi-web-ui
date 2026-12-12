@@ -28,7 +28,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        node-version: ["22", "24"]
+        node-version: ["24", "25"]
     steps:
       - uses: actions/checkout@v4
 
@@ -131,16 +131,19 @@ jobs:
         run: |
           npm ci
           npm run build
+          # ship production node_modules so the archive runs without npm install
+          npm prune --omit=dev
 
-      - name: "Package the compiled UI + Node runtime"
+      - name: "Package the compiled UI + runtime + production node_modules"
         run: |
           mkdir -p release
           tar -czf release/pi-web-ui.tar.gz \
             public \
             lib \
+            node_modules \
             server.mjs agent-hub.mjs terminal-hub.mjs session-worker.mjs session-id.mjs \
             peer-supervisor.mjs peer-tools.mjs stop.mjs \
-            package.json package-lock.json README.md docs
+            package.json package-lock.json README.md .env.example docs
 
       - name: "Create GitHub Release and upload pi-web-ui.tar.gz"
         uses: softprops/action-gh-release@v2
@@ -150,8 +153,8 @@ jobs:
           body: |
             Compiled pi web bundle and Node runtime for commit `${{ github.sha }}`.
 
-            All build-and-test matrix jobs passed on Ubuntu + Windows, Node 22 + 24.
-            Install with `npm ci`, then run `npm start`.
+            All build-and-test matrix jobs passed on Ubuntu + Windows, Node 24 + 25.
+            Unpack, optionally copy `.env.example` to `.env`, then run `npm start`.
           files: release/pi-web-ui.tar.gz
           generate_release_notes: true
           make_latest: true

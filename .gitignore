@@ -38,6 +38,7 @@ yarn-error.log*
 # --- credentials / secrets ----------------------------------------------------
 .env
 .env.*
+!.env.example
 .env.local
 .npmrc
 auth.json
