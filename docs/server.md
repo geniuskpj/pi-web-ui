@@ -265,7 +265,16 @@ Common helpers:
   the FULL text to `os.tmpdir()/pi-web-bash-*.log` and returns a note with the path.
 
 **read_file**: 2MB cap, 1-based `offset`, `limit` clamped 1..2000 (default 400), `N| ` line prefixes,
-"(more lines; use offset)" hint.
+"(more lines; use offset)" hint. **Refuses image files** (extension-sniffed PNG/JPEG/GIF/WebP/BMP):
+reading an 800KB photo as text turns base64 into ~120k tokens; it errors with a pointer to read_img.
+
+**read_img** (2026-12-12): the correct way to view an image. Downscales so the longest edge ≤ `maxEdge`
+(default 1568) using whatever is fastest on the host — Pillow (`python3`/`python`) → Windows
+System.Drawing via PowerShell → macOS `sips` → a pure-JS PNG codec (decode → box-resize → re-encode,
+`zlib` only) as the universal fallback — and returns a REAL image content block (JPEG q80, or PNG for
+PNGs) plus a one-line note ("2000x1200 → 1568x941, `native-resize`, ~1968 tokens"). `maxEdge`/`quality`
+optional. Header-only dimension sniffing (PNG/JPEG/GIF/WebP/BMP) needs no decode. ~120k → ~2k tokens.
+Test: `npm run test:read-img` (also asserts read_file refusal).
 
 **write_file**: 2MB content cap, `createDirs` opt-in mkdir -p, ENOENT → actionable retry hint; runs
 inside the mutation queue.

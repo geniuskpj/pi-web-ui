@@ -71,6 +71,7 @@ import { netClassOf } from "./lib/net-class.mjs";
 import { planRangeWindow } from "./lib/range-window.mjs";
 import { resolveSystemPrompt } from "./lib/system-prompt.mjs";
 import { removeServerInfo, serverInfoPath, writeServerInfo } from "./lib/server-info.mjs";
+import { imageMimeOf, imageSize, readImageForModel } from "./lib/image-read.mjs";
 
 // Minimal .env loader — optional, no dependency. `.env` next to server.mjs is read BEFORE any
 // config below is captured, so a machine without exported env vars can run the app by dropping a
@@ -945,12 +946,36 @@ const builtinTools = [
 		async execute(_id, params) {
 			const p = assertInsideRoots(params.path, { mustExist: true });
 			const st = fs.statSync(p);
+			const mime = imageMimeOf(p);
+			if (mime) {
+				// reading an image as text turns it into a base64 blob in the transcript (~120k tokens).
+				const dim = imageSize(fs.readFileSync(p).subarray(0, 64 * 1024));
+				throw new Error(`${path.basename(p)} is an image${dim ? ` (${dim.w}x${dim.h})` : ""} (${mime}, ${Math.round(st.size / 1024)}KB). Use read_img — it downsizes the image for the model automatically and returns it as a real image block.`);
+			}
 			if (st.size > 2 * 1024 * 1024) throw new Error("file too large (>2MB): " + p);
 			const lines = fs.readFileSync(p, "utf8").split("\n");
 			const off = Math.max(0, Number(params.offset || 1) - 1);
 			const lim = Math.max(1, Math.min(2000, Number(params.limit || 400)));
 			const slice = lines.slice(off, off + lim).map((l, i) => `${off + i + 1}| ${l}`).join("\n");
 			return { content: [{ type: "text", text: `${p} (${lines.length} lines)\n${slice}${off + lim < lines.length ? "\n... (more lines; use offset)" : ""}` }] };
+		},
+	},
+	{
+		name: "read_img", label: "Read image", source: "builtin",
+		description: "Read an IMAGE file the right way: downscaled (longest edge <= 1568px) and returned as an actual image so the model's vision encoder sees it — never as base64 TEXT. Prefer this over read_file for png/jpg/jpeg/gif/webp/bmp; an 800KB photo otherwise costs ~120k tokens. No npm packages: native resize (Pillow/System.Drawing/sips) with a pure-JS PNG fallback. Parameters: path (required), maxEdge (optional, default 1568), quality (optional JPEG quality, default 80).",
+		parameters: { type: "object", properties: { path: { type: "string", description: "image path (absolute or workspace-relative)" }, maxEdge: { type: "number", description: "longest edge in px, default 1568" }, quality: { type: "number", description: "JPEG quality 1-100, default 80" } }, required: ["path"] },
+		async execute(_id, params) {
+			const p = assertInsideRoots(params.path, { mustExist: true });
+			const st = fs.statSync(p);
+			if (st.size > 64 * 1024 * 1024) throw new Error("image too large (>64MB): " + p);
+			const r = readImageForModel(p, { maxEdge: Math.max(128, Math.min(4096, Number(params.maxEdge) || 1568)), quality: Math.max(1, Math.min(100, Number(params.quality) || 80)), tmpDir: path.join(DATA_DIR, "tmp") });
+			return {
+				content: [
+					{ type: "image", data: r.base64, mimeType: r.mimeType },
+					{ type: "text", text: `${path.basename(p)} — ${r.width}x${r.height}px, ${(r.resizedBytes / 1024).toFixed(0)}KB (original ${(r.originalBytes / 1024).toFixed(0)}KB, ${r.method}${r.width ? `, ~${r.tokens} tokens` : ""})` },
+				],
+				details: { width: r.width, height: r.height, method: r.method, bytes: r.resizedBytes },
+			};
 		},
 	},
 	{

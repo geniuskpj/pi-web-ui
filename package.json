@@ -67,7 +67,8 @@
     "test:stopstate": "node tests/stop-state.test.mjs",
     "test:arena": "node tests/arena-peer.test.mjs",
     "test:imagedims": "node tests/image-dims.test.mjs",
-    "test:attachments": "node tests/file-attachments.test.mjs"
+    "test:attachments": "node tests/file-attachments.test.mjs",
+    "test:read-img": "node tests/read-img.test.mjs"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.4.0",
