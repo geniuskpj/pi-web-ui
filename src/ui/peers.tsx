@@ -36,11 +36,14 @@ export function PeerStrip({ agent, onOpen }: { agent: any; onOpen: (peer: Peer) 
 		<div class="pw-peer-strip" role="status" aria-label="subagents">
 			<span class="pw-peer-strip-label">{running ? `${running} running` : "peers"}</span>
 			{peers.map((p) => (
-				<span key={p.id} class={`pw-peer-chip pw-peer-${peerTone(p.status)}`} title={`${p.taskPreview || p.id}${p.error ? `\n${p.error}` : ""}`}>
+				<span key={p.id} class={`pw-peer-chip pw-peer-${peerTone(p.status)}${p.timeoutNotice ? ` pw-peer-alarm-${p.timeoutNotice.kind}` : ""}`} title={`${p.taskPreview || p.id}${p.error ? `\n${p.error}` : ""}${p.timeoutNotice ? `\n${p.timeoutNotice.message}` : ""}`}>
 					<button type="button" class="pw-peer-open" onClick={() => onOpen(p)}>
 						<span class="pw-peer-dot" aria-hidden="true" />
 						<span class="pw-peer-name">{peerLabel(p)}</span>
 					</button>
+					{p.status === "running" && p.timeoutNotice && (
+						<button type="button" class="pw-peer-extend" title="Approve +10 minutes — the peer keeps working" onClick={() => agent?.controlPeer?.("extend", p.id)}>+10m</button>
+					)}
 					{p.status === "running" && (
 						<button type="button" class="pw-peer-x" title="Stop this peer" onClick={() => agent?.controlPeer?.("stop", p.id)}>■</button>
 					)}
@@ -137,6 +140,12 @@ export function PeerPanel({ agent, peer, onClose }: { agent: any; peer: Peer; on
 				<button type="button" class="pw-peer-close" onClick={onClose} title="Close">✕</button>
 			</header>
 			{peer.taskPreview && <div class="pw-peer-task">{peer.taskPreview}</div>}
+			{status === "running" && peer.timeoutNotice && (
+				<div class={`pw-peer-alarm pw-peer-alarm-${peer.timeoutNotice.kind}`} role="alert">
+					<span>{peer.timeoutNotice.message}</span>
+					<button type="button" onClick={() => agent?.controlPeer?.("extend", peer.id)}>+10m</button>
+				</div>
+			)}
 			<div class="pw-peer-body" ref={bodyRef}>
 				{err && <div class="pw-peer-err">{err}</div>}
 				{entries.map((e, i) => (

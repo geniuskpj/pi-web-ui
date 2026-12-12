@@ -110,6 +110,7 @@ export function createPeerIntegration({ hub, usableTools, piDir, workspaceDir, e
 				"- status: this session's peers with live status, elapsed time and token use.",
 				"- stop: cancel a running peer (`peerId`), or all of them (`all:true`).",
 				"- steer: send guidance to a RUNNING peer (`peerId` + `text`); applied at its next step.",
+				"- extend: add 10 minutes to a RUNNING peer's wall-clock budget (`peerId`) after a timeout alarm.",
 				"- retry: resume a FINISHED peer that failed (`peerId`). A live peer must be stopped first.",
 				"",
 				"Use read-only roles (reviewer, oracle, scout) for opinions and reviews; `worker` can edit files.",
@@ -118,7 +119,7 @@ export function createPeerIntegration({ hub, usableTools, piDir, workspaceDir, e
 			parameters: {
 				type: "object",
 				properties: {
-					action: { type: "string", enum: ["run", "list", "status", "stop", "steer", "retry"], description: "what to do" },
+					action: { type: "string", enum: ["run", "list", "status", "stop", "steer", "extend", "retry"], description: "what to do" },
 					role: { type: "string", description: "role name for run (reviewer, oracle, scout, worker, delegate)" },
 					task: { type: "string", description: "self-contained task for the peer, with the paths it needs" },
 					peerId: { type: "string", description: "peer id for stop/steer/retry (see status)" },
@@ -155,20 +156,20 @@ export function createPeerIntegration({ hub, usableTools, piDir, workspaceDir, e
 					const tail = `budget: ${budget.spawns} spawns left, ${budget.concurrent} concurrent (${budget.concurrentGlobal} globally)`;
 					return asText(peers.length ? `${peers.map(peerLine).join("\n")}\n${tail}` : `no peers yet\n${tail}`, { peers, budget });
 				}
-				if (action === "stop" || action === "steer" || action === "retry") {
+				if (action === "stop" || action === "steer" || action === "extend" || action === "retry") {
 					const text = String(params?.text || "").slice(0, MAX_STEER_CHARS);
 					// the control path needs the SAME guarantee as `run` (deepseek review P1): an exception
 					// here used to escape execute() and leave the parent's tool call with no result at all
 					try {
 						const r = await hubRef().controlPeer(parentSessionId, String(params?.peerId || ""), params?.all ? "stop-all" : action, { text, reason: "the parent agent stopped it" });
-						const okText = params?.all ? `stopped ${r.stopped ?? 0} peer(s)` : `${action === "steer" ? "steered" : action === "retry" ? "retrying" : "stopping"} ${params?.peerId}`;
+						const okText = params?.all ? `stopped ${r.stopped ?? 0} peer(s)` : action === "extend" ? `extended ${params?.peerId} by +10m (new deadline ${r.deadlineAt ? new Date(r.deadlineAt).toLocaleTimeString() : "?"})` : `${action === "steer" ? "steered" : action === "retry" ? "retrying" : "stopping"} ${params?.peerId}`;
 						return asText(r.ok ? okText : `could not ${action}: ${r.reason}`);
 					} catch (err) {
 						const res = buildPeerResult({ status: "error", peerId: params?.peerId || null, role: null, error: `the ${action} request failed: ${String(err?.message || err)}` });
 						return asText(resultText(res), res);
 					}
 				}
-				if (action !== "run") return asText(`unknown action "${action}" — use run, list, status, stop, steer or retry`);
+				if (action !== "run") return asText(`unknown action "${action}" — use run, list, status, stop, steer, extend or retry`);
 
 				const role = resolvePeerRole(params?.role);
 				if (!role) {

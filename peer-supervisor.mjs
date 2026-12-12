@@ -26,8 +26,11 @@
 import { PEER_LIMITS, TERMINAL_STATUSES, checkPeerBudget, checkPeerRunBudget, peerStarted, peerEnded, findPeer, peerView, peerStatusOf, danglingSpawns } from "./lib/peer-lifecycle.mjs";
 
 const CANCEL_GRACE_MS = 5000;
+const TIMEOUT_WARNING_MS = 60_000;  // advance notice: the peer keeps working while the user decides
+const TIMEOUT_RESPONSE_GRACE_MS = 60_000; // final alarm at the deadline; no silent timeout
+const TIMEOUT_EXTENSION_MS = 10 * 60_000;
 
-export function createPeerSupervisor({ run, journal, onEvent = () => {}, limits = PEER_LIMITS, now = () => Date.now() } = {}) {
+export function createPeerSupervisor({ run, journal, onEvent = () => {}, limits = PEER_LIMITS, now = () => Date.now(), timeoutWarningMs = TIMEOUT_WARNING_MS, timeoutGraceMs = TIMEOUT_RESPONSE_GRACE_MS, timeoutExtensionMs = TIMEOUT_EXTENSION_MS } = {}) {
 	if (typeof run !== "function") throw new Error("createPeerSupervisor needs a run()");
 	if (typeof journal !== "function") throw new Error("createPeerSupervisor needs a journal() accessor");
 
@@ -48,6 +51,59 @@ export function createPeerSupervisor({ run, journal, onEvent = () => {}, limits 
 	};
 
 	const emit = (parentId, peer) => { try { onEvent(parentId, peer); } catch { /* a listener must not break a run */ } };
+
+	function clearWallClock(rec) {
+		for (const key of ["warningTimer", "deadlineTimer", "killTimer"]) {
+			clearTimeout(rec[key]);
+			rec[key] = null;
+		}
+	}
+
+	/** The wall clock now has a WARNING + RESPONSE window, not a silent hard kill. */
+	function armWallClock(rec) {
+		clearWallClock(rec);
+		const remaining = Math.max(0, rec.deadlineAt - now());
+		const extensionMinutes = Math.round(timeoutExtensionMs / 60000);
+		rec.warningTimer = setTimeout(() => {
+			if (!records.has(rec.id) || rec.cancelledAs) return;
+			rec.timeoutNotice = {
+				kind: "warning", deadlineAt: rec.deadlineAt, respondBy: rec.deadlineAt + timeoutGraceMs,
+				message: `⏰ ${rec.role || "peer"} reaches its wall-clock budget in ${Math.max(1, Math.ceil((rec.deadlineAt - now()) / 1000))}s. It is still working — choose +${extensionMinutes}m to extend, or Stop.`,
+			};
+			emit(rec.parentId, viewOf(rec));
+		}, Math.max(0, remaining - timeoutWarningMs));
+		rec.warningTimer.unref?.();
+		rec.deadlineTimer = setTimeout(() => {
+			if (!records.has(rec.id) || rec.cancelledAs) return;
+			const respondBy = now() + timeoutGraceMs;
+			rec.timeoutNotice = {
+				kind: "deadline", deadlineAt: rec.deadlineAt, respondBy,
+				message: `🚨 ${rec.role || "peer"} reached ${Math.round(limits.maxWallClockMs / 1000)}s and is STILL RUNNING. User: choose +${extensionMinutes}m to keep it working, or Stop. Automatic timeout in ${Math.ceil(timeoutGraceMs / 1000)}s if nobody responds.`,
+			};
+			emit(rec.parentId, viewOf(rec));
+			rec.killTimer = setTimeout(() => {
+				rec.getsTimedOut = true;
+				cancelOne(rec.id, { reason: `peer exceeded ${Math.round(limits.maxWallClockMs / 1000)}s without an approved +${extensionMinutes}m extension`, status: "timeout" });
+			}, Math.max(0, timeoutGraceMs));
+			rec.killTimer.unref?.();
+		}, remaining);
+		rec.deadlineTimer.unref?.();
+	}
+
+	/** Add ten minutes to the existing deadline. The child is never paused or restarted. */
+	function extend(peerId, { reason = "the user requested +10 minutes" } = {}) {
+		const rec = records.get(peerId);
+		if (!rec) return { ok: false, reason: "this peer already finished — nothing to extend" };
+		if (rec.cancelledAs || rec.controller.signal.aborted) return { ok: false, reason: "this peer is already stopping and cannot be extended" };
+		rec.timeoutExtensions = (rec.timeoutExtensions || 0) + 1;
+		rec.deadlineAt = Math.max(now(), rec.deadlineAt || 0) + timeoutExtensionMs;
+		rec.timeoutNotice = null;
+		rec.lastTimeoutExtension = { at: now(), ms: timeoutExtensionMs, reason: String(reason || "extension requested") };
+		armWallClock(rec);
+		const peer = viewOf(rec);
+		emit(rec.parentId, peer);
+		return { ok: true, peer, deadlineAt: rec.deadlineAt, timeoutExtensions: rec.timeoutExtensions };
+	}
 
 	function spawn({ parentId, role, task, model = null, thinking = null, depth = 0, sessionFactory }) {
 		const spawnsPerParent = journalOf(parentId).length; // cumulative, persisted (D8): a loop cannot reset it
@@ -77,17 +133,12 @@ export function createPeerSupervisor({ run, journal, onEvent = () => {}, limits 
 			id: peerId, parentId, role: role?.name || null, model, controller,
 			status: "running", turns: 0, tokens: 0, usage: { input: 0, output: 0, cost: 0 },
 			lastText: "", currentTool: null, startedAt: now(), entry, sessionId: null,
+			deadlineAt: now() + limits.maxWallClockMs, timeoutExtensions: 0, timeoutNotice: null,
 			forceAfter: (status, reason, delayMs) => forceAfter(status, reason, delayMs),
 		};
 		records.set(peerId, record);
 		tree.set(peerId, parentId);
-
-		const timeout = setTimeout(() => {
-			record.getsTimedOut = true;
-			// the wall clock is a BUDGET, not a suggestion: settle it as `timeout` even if the run hangs
-			cancelOne(peerId, { reason: `peer exceeded ${Math.round(limits.maxWallClockMs / 1000)}s`, status: "timeout" });
-		}, limits.maxWallClockMs);
-		timeout.unref?.();
+		armWallClock(record);
 
 		record.promise = (async () => {
 			try {
@@ -122,7 +173,7 @@ export function createPeerSupervisor({ run, journal, onEvent = () => {}, limits 
 				record.error = record.cancelReason || String(err?.message || err);
 				return { status: record.status, error: record.error, sessionId: record.sessionId, role: role?.name || null, model, usage: record.usage, turns: record.turns, peerId };
 			} finally {
-				clearTimeout(timeout);
+				clearWallClock(record);
 				// TERMINAL STATUS BEFORE ANY JOURNAL WRITE (grok pre-restart review, P1): `peerEnded` refuses a
 				// non-terminal status and a throw HERE would reject the promise — the one thing the parent's tool
 				// call must never see. An unknown runner status becomes `error`.
@@ -156,7 +207,8 @@ export function createPeerSupervisor({ run, journal, onEvent = () => {}, limits 
 			id: rec.id, role: rec.role, model: rec.model, status: rec.status,
 			startedAt: rec.startedAt, elapsedMs: Math.max(0, now() - rec.startedAt),
 			currentTool: rec.currentTool, lastText: rec.lastText, turns: rec.turns, usage: rec.usage,
-			sessionId: rec.sessionId,
+			sessionId: rec.sessionId, deadlineAt: rec.deadlineAt, timeoutExtensions: rec.timeoutExtensions,
+			timeoutNotice: rec.timeoutNotice, timeoutExtensionMs,
 		};
 	}
 
@@ -246,7 +298,7 @@ export function createPeerSupervisor({ run, journal, onEvent = () => {}, limits 
 	}
 
 	return {
-		spawn, wait, cancel, peersOf, statusOf, noteUpdate, sweep,
+		spawn, wait, cancel, extend, peersOf, statusOf, noteUpdate, sweep,
 		limits,
 		liveCount: countLive,
 		has: (peerId) => records.has(peerId),
@@ -255,4 +307,4 @@ export function createPeerSupervisor({ run, journal, onEvent = () => {}, limits 
 	};
 }
 
-export { PEER_LIMITS, CANCEL_GRACE_MS };
+export { PEER_LIMITS, CANCEL_GRACE_MS, TIMEOUT_WARNING_MS, TIMEOUT_RESPONSE_GRACE_MS, TIMEOUT_EXTENSION_MS };

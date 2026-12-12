@@ -214,5 +214,50 @@ const okRunner = async (peer, hooks) => {
 	check("F7 …and settles the peer once only its SIGNAL is aborted", swept.length === 1 && settled !== null, `swept=${swept.length} settled=${settled?.status}`);
 }
 
+// ── WALL-CLOCK ALARM + USER-APPROVED EXTENSION ─────────────────────────────
+function timeoutHarness(run) {
+	const journals = new Map();
+	const events = [];
+	const sup = createPeerSupervisor({
+		run, journal: (sid) => journals.get(sid) || [], onEvent: (parentId, peer) => events.push({ parentId, peer }),
+		limits: { ...PEER_LIMITS, maxWallClockMs: 120 }, timeoutWarningMs: 40, timeoutGraceMs: 150, timeoutExtensionMs: 600000,
+	});
+	return { sup, journals, events };
+}
+async function untilNotice(events, kind) {
+	for (let i = 0; i < 100; i++) {
+		const hit = events.find((e) => e.peer.timeoutNotice?.kind === kind);
+		if (hit) return hit;
+		await sleep(10);
+	}
+	return null;
+}
+{
+	const h = timeoutHarness(async (peer) => { while (!peer.signal.aborted) await sleep(5); return { status: "ok", summary: "ignored" }; });
+	const s = h.sup.spawn({ parentId: "P", role: role("reviewer"), task: "long review" });
+	const warning = await untilNotice(h.events, "warning");
+	check("T1 an advance alarm arrives while the peer is still running", !!warning && h.sup.has(s.peerId) && !s.record.controller.signal.aborted);
+	check("T2 the alarm offers the user a +10m action", /\+10m/.test(warning?.peer.timeoutNotice?.message || "") && warning.peer.timeoutExtensionMs === 600000);
+	const deadline = await untilNotice(h.events, "deadline");
+	check("T3 the deadline opens a response window instead of killing immediately", !!deadline && h.sup.has(s.peerId) && !s.record.controller.signal.aborted);
+	const out = await Promise.race([s.promise, sleep(2000).then(() => null)]);
+	check("T4 an UNANSWERED deadline still ends as timeout (runaway work stays bounded)", out?.status === "timeout" && /without an approved/.test(String(out?.error)), `${out?.status}: ${out?.error}`);
+	check("T5 extending an unknown/already-finished peer is refused", h.sup.extend(s.peerId).ok === false);
+}
+{
+	let finish;
+	const h = timeoutHarness(() => new Promise((resolve) => { finish = () => resolve({ status: "ok", summary: "completed after extension", usage: { input: 1, output: 1, cost: 0 } }); }));
+	const s = h.sup.spawn({ parentId: "P", role: role("reviewer"), task: "productive review" });
+	const deadline = await untilNotice(h.events, "deadline");
+	const oldDeadline = s.record.deadlineAt;
+	const extended = h.sup.extend(s.peerId, { reason: "test user approved" });
+	check("T6 +10m extends the SAME live peer instead of restarting it", extended.ok === true && extended.timeoutExtensions === 1 && extended.deadlineAt >= oldDeadline + 600000 && extended.deadlineAt <= Date.now() + 600000 && h.sup.has(s.peerId));
+	check("T7 the extension clears the alarm and emits a fresh deadline", !h.sup.statusOf("P", s.peerId).timeoutNotice && h.events.at(-1).peer.deadlineAt === extended.deadlineAt);
+	finish();
+	const out = await s.promise;
+	check("T8 the productive peer finishes normally after the user's extension", out.status === "ok" && out.summary === "completed after extension");
+	check("T9 completion disarms the extended wall clock", h.sup.has(s.peerId) === false && !!deadline);
+}
+
 console.log(`\n[peer-supervisor] ${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

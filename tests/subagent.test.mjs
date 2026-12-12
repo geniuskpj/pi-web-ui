@@ -231,6 +231,9 @@ function makeHub({ reply = "THE PEER REPORT", replies = null, persist = async ()
 	check("C4 an unknown peerId is a refusal with a reason, not a crash", unknown.ok === false && /unknown peer/.test(unknown.reason));
 	const steered = await hub.controlPeer("P", s.peerId, "steer", { text: "also check the tests" });
 	check("C4b steer goes through the SAME hub.steer a session uses (C14)", steered.ok === true);
+	const extended = await hub.controlPeer("P", s.peerId, "extend", { reason: "user approved +10m" });
+	check("C4c a running peer can be extended by +10m with the new deadline returned",
+		extended.ok === true && Number(extended.deadlineAt) > Date.now() + 9 * 60 * 1000 && Number(extended.timeoutExtensions) >= 1, JSON.stringify(extended));
 	const stopped = await hub.controlPeer("P", s.peerId, "stop", { reason: "test stop" });
 	check("C5 the parent CAN stop its peer", stopped.ok === true, JSON.stringify(stopped));
 	const out = await s.promise;

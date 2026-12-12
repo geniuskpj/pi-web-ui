@@ -25,6 +25,10 @@ export type Peer = {
 	currentTool?: string | null;
 	lastText?: string;
 	sessionId?: string | null;
+	deadlineAt?: number | null;
+	timeoutExtensions?: number;
+	timeoutExtensionMs?: number;
+	timeoutNotice?: { kind: "warning" | "deadline"; deadlineAt: number; respondBy: number; message: string } | null;
 };
 
 export type PeerBudget = { spawns: number; concurrent: number; concurrentGlobal: number };
