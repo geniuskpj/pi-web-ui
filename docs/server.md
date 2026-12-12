@@ -1,6 +1,6 @@
 # server.mjs — Server internals
 
-> Updated 2026-10-27 · See also: [architecture.md](architecture.md) (module map, trust model) ·
+> Updated 2026-12-12 · See also: [architecture.md](architecture.md) (module map, trust model) ·
 [client.md](client.md) (browser caller) · [terminal.md](terminal.md) (terminal WS security)
 
 Covers `server.mjs`, `agent-hub.mjs`, `session-worker.mjs`, `session-id.mjs`.

@@ -1,6 +1,6 @@
 # Terminal — terminal-hub.mjs + src/ui/terminal.tsx
 
-> Updated 2026-10-21 · See also: [architecture.md](architecture.md) (trust model) ·
+> Updated 2026-12-12 · See also: [architecture.md](architecture.md) (trust model) ·
 [server.md](server.md) (upgrade gating, exec bridge) · [client.md](client.md) (chat-side command bridge)
 
 Covers `terminal-hub.mjs` (server), `src/ui/terminal.tsx` (client dock), `src/ui/wterm-loader.ts`,

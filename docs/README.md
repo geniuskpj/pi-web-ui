@@ -1,6 +1,6 @@
 # pi-web-ui — docs index
 
-> Updated 2026-10-21. These are REFERENCE docs: they describe the code as it is (function names,
+> Updated 2026-12-12. These are REFERENCE docs: they describe the code as it is (function names,
 > invariants, caps, failure modes) and double as the review substrate for model-based code review.
 > Companion files: [`../bugs.md`](../bugs.md) (open items), [`lessons.md`](lessons.md) (contracts/patterns/decisions), [`features.md`](features.md) (per-feature write-ups).
 
@@ -17,7 +17,9 @@
    ConPTY / pipes), bridge capability probing, provisioning, protocol, lifecycle, security.
 5. **[features.md](features.md)** — per-feature implementation notes (versions, retry/auto-retry,
    compact, fetch tool, cdp-open, terminal dock, bundling, extensions + tools).
-6. **[lessons.md](lessons.md)** — vendored-code contracts to re-check on upstream bumps, debugging
+6. **[release-notes.md](release-notes.md)** — what the current/last release contains; what is uncommitted;
+   how CI publishes `pi-web-ui.tar.gz` to GitHub Releases on every green push to `main`.
+7. **[lessons.md](lessons.md)** — vendored-code contracts to re-check on upstream bumps, debugging
    patterns, standing architecture decisions, incident lessons.
 
 ## Read this if you are changing…

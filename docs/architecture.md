@@ -1,6 +1,6 @@
 # pi-web-ui — Architecture
 
-> Updated 2026-11-21 · Index + reading order: [docs/README.md](README.md)
+> Updated 2026-12-12 · Index + reading order: [docs/README.md](README.md)
 
 Docs index: **architecture.md** (this file) · [server.md](server.md) · [terminal.md](terminal.md) · [client.md](client.md)
 
@@ -30,41 +30,46 @@ Browser (any device)                 Node server (:8787)
 
 | File | Responsibility |
 |---|---|
-| `server.mjs` (1570 L) | Hono app: auth gate, REST, exec bridge, fs endpoints, LLM proxy, static serving, WS routing/upgrade, builtin tools (read/write/edit/bash), pi extension loader |
-| `terminal-hub.mjs` (998 L) | Pseudo-terminal hub: pty tier (msys2 `script.exe`) / pipes tier (`bash -i`), JSON-frame WS protocol, replay ring, session lifecycle |
+| `server.mjs` | Hono app: auth gate, REST, exec bridge, fs endpoints, LLM proxy, static serving, WS routing/upgrade, builtin tools (read/write/edit/bash/read_img), pi extension loader |
+| `stop.mjs` + `lib/server-info.mjs` | non-Ctrl+C shutdown: authenticated `POST /api/server/shutdown` (loopback-only), atomic `<data>/server-<port>.json` PID record, verified `taskkill /T /F` fallback |
+| `terminal-hub.mjs` | Pseudo-terminal hub: pty tier (msys2 `script.exe`) / pipes tier (`bash -i`), JSON-frame WS protocol, replay ring, session lifecycle |
 | `agent-hub.mjs` | **Server-side agent sessions — the DEFAULT chat path**: Agent per session with in-process tools (builtin+pi extensions), effective system prompt, settings.json default model; subscribe-first attach, debounced persist, per-session SSE subscriber sets; `retry()` resumes a failed run AT THE FAILURE POINT (drop the error message → `agent.continue()`; no duplicated user turn, completed tools not re-run) with auto-retry (default 5 attempts, 3s→6s→9s→10s→30s waits) for rate-limit/network/transient-5xx errors |
-| `session-worker.mjs` (89 L) | Worker-thread JSONL session store (atomic tmp+rename writes) |
-| `session-id.mjs` (5 L) | Shared `SESSION_ID_RE` (`^[A-Za-z0-9_-]{1,80}$`) used on both sides of the worker seam |
-| `lib/pi-catalog.mjs` | merged provider catalog: builtin catalog ∪ `models-store.json` ∪ `.pi/models.json` ∪ `auth.json`; usable-only projection for the picker, keyless placeholder, `$ENV` keys |
-| `lib/provider-models.mjs` | provider `/models` discovery (boot + 30 min): parse + merge new ids into a provider's list |
+| `session-worker.mjs` | Worker-thread JSONL session store (atomic tmp+rename writes) |
+| `session-id.mjs` | Shared `SESSION_ID_RE` (`^[A-Za-z0-9_-]{1,80}$`) used on both sides of the worker seam |
+| `lib/pi-catalog.mjs` | merged provider catalog: builtin catalog ∪ `models-store.json` ∪ `.pi/models.json` ∪ `auth.json`; usable-only projection for the picker, keyless placeholder, `$ENV` keys; `google` is normalized to the OpenAI-compatible endpoint |
+| `lib/provider-models.mjs` | provider `/models` discovery (boot + 30 min, `PI_WEB_MODEL_DISCOVERY_MS`): parse + merge new ids; cumulative last-known-good union, failed/empty refreshes keep the previous ids |
+| `lib/retry-policy.mjs` | auto-retry backoff: 503/429/network classification, the 3s/6s/9s/10s/30s schedule, `max_wait_ms` admission-cap handling, Retry-After + jitter (used by `agent-hub.mjs`) |
+| `lib/google-generative.mjs` | NATIVE Gemini `generateContent` adapter — preserves `thoughtSignature` across tool calls (OpenAI-compat path cannot); used only for Gemini tool turns |
+| `lib/image-read.mjs` | `read_img` support: header-only dimensions (PNG/JPEG/GIF/WebP/BMP), photon-node WASM downscale (`@silvia-odwyer/photon-node`, same decoder pi ships), pure-JS PNG fallback, `PI_WEB_READ_IMG(_MAX_EDGE)` toggles |
+| `lib/media-egress.mjs` | content-addressed media store + hash redaction for egress (WS attach snapshot, `/range`, `/session/:id`) |
 | `lib/session-search.mjs` | whole-session find: roles, turns, snippets with match offsets, caps |
 | `lib/rg-json.mjs` | `rg --json` argv + parser for the workspace search (grouped, per-file caps) |
 | `lib/image-dims.mjs` | pixel size from an image HEADER alone (PNG/JPEG/GIF/WebP/BMP) — lets the composer apply the resolution cap without decoding |
 | `lib/peer-roles.mjs` | peer (subagent) roles: `.pi/agents/<role>.md` + frontmatter, the read-only tool floor, `toolsForRole` |
 | `lib/peer-lifecycle.mjs` | peer journal + `peerStatusOf()` (status survives a restart), budgets, the frozen tool-result schema |
-| `peer-supervisor.mjs` | peer lifecycle owner: child promises, abort tree, caps, heartbeat — no hub lock across a child run |
+| `peer-supervisor.mjs` | peer lifecycle owner: child promises, abort tree, caps, heartbeat — no hub lock across a child run. **Uncommitted work-in-flight adds a wall-clock `extend` deadline (+10m) with a 60s warning and a 60s response grace** |
 | `peer-tools.mjs` | server wiring: role files from disk, per-session tool list, the bound `subagent` tool |
 | `src/image-encode.ts` | browser-side encode (`encodeForModel`: decide → capped decode → plan → webp/jpeg) + binary upload (`uploadImage`) |
 | `lib/display-gate.mjs` | which user turns a large session shows (seq-space gate) |
 | `lib/turn-timing.mjs` | opt-in `PI_WEB_TIMING=1` turn timeline (fetch headers/first chunk + hub stages) |
-| `build.mjs` (138 L) | esbuild bundle (`app-[hash].js`), hljs→lib/common alias, manifest.json, .br/.gz precompression, stale-bundle pruning |
-| `vendor-wterm.mjs` (136 L) | Downloads prebuilt `@wterm/dom`+`@wterm/core` npm tarballs, esbuild-bundles one ESM file into `public/vendor/wterm/` |
-| `src/main.tsx` (675 L) | Boot: storage init, token-aware fetch/WS monkeypatch, system-prompt resolve, tools prefetch, Agent creation, session load/save/delete, App shell |
-| `src/ui/chat.tsx` (964 L) | Message rendering (markdown after end, plain while streaming), tool rows keyed by toolCallId, UI-only partials map, composer/editor, attachments, usage bar |
-| `src/ui/file-attachments.ts` | Shared text-attachment wire serializer + display parser; sent files render as collapsed, expandable file blocks without changing the agent payload |
-| `src/ui/terminal.tsx` (923 L) | Terminal dock client: wterm lifecycle, WS JSON protocol, OSC 133/7 scanner, mobile entry bar, click-to-move, key strip |
-| `src/ui/file-picker.tsx` (491 L) | Workspace explorer dialog: two panes, preview cache, multi-select batch attach |
-| `src/storage.ts` (248 L) | Store classes over LocalStorageBackend; `ProviderKeysStore` mirrors `pi.key.<provider>` to localStorage (fast tier) |
-| `src/local-storage-backend.js` (189 L) | Synchronous localStorage-backed IDB replacement (memory map + per-store key index) |
-| `src/session-sync.ts` (214 L) | `/ws/sync` client: metadata merge, push coalescing, pending-push queue, tombstones |
-| `src/proxy-agent.ts` (188 L) | Client adapter for the SERVER-side agent loop (default chat path): WS event replay → local Agent-like state, survives reconnects |
-| `src/ui/proxy-stream.ts` (135 L) | streamFn with CORS-proxy rewrite (clone-before-proxy) + getApiKey resolver races |
-| `src/pi-tools.ts` (79 L) | Declares server tools to the browser agent; execute() → `/api/exec/tool` (NDJSON streaming for bash) |
-| `src/pi-import.ts` (118 L) | pi config cache (`pi.modelsCache`, `window.__PI_PROVIDERS`), default-model pick |
-| `src/llm.ts` (60 L) | Vendored `defaultConvertToLlm` (role filter) + system-notification → `<system>` user message |
-| `src/id.ts` (43 L) | `makeId()` (randomUUID → getRandomValues v4) and `copyText()` (clipboard → execCommand) — secure-context fallbacks |
+| `build.mjs` | esbuild bundle (`app-[hash].js`), hljs→lib/common alias, manifest.json, .br/.gz precompression, stale-bundle pruning |
+| `vendor-wterm.mjs` | Downloads prebuilt `@wterm/dom`+`@wterm/core` npm tarballs, esbuild-bundles one ESM file into `public/vendor/wterm/` |
+| `src/main.tsx` | Boot: storage init, token-aware fetch/WS monkeypatch, system-prompt resolve, tools prefetch, Agent creation, session load/save/delete, App shell |
+| `src/ui/chat.tsx` | Message rendering (markdown after end, plain while streaming), tool rows keyed by toolCallId, UI-only partials map, composer/editor, attachments, usage bar |
+| `src/ui/file-attachments.ts` | **UNCOMMITTED work-in-flight**: collapse sent text-file attachments into an expandable block; keeps the agent payload unchanged |
+| `src/ui/terminal.tsx` | Terminal dock client: wterm lifecycle, WS JSON protocol, OSC 133/7 scanner, mobile entry bar, click-to-move, key strip |
+| `src/ui/file-picker.tsx` | Workspace explorer dialog: two panes, preview cache, multi-select batch attach |
+| `src/storage.ts` | Store classes over LocalStorageBackend; `ProviderKeysStore` mirrors `pi.key.<provider>` to localStorage (fast tier) |
+| `src/local-storage-backend.js` | Synchronous localStorage-backed IDB replacement (memory map + per-store key index) |
+| `src/session-sync.ts` | `/ws/sync` client: metadata merge, push coalescing, pending-push queue, tombstones |
+| `src/proxy-agent.ts` | Client adapter for the SERVER-side agent loop (default chat path): WS event replay → local Agent-like state, survives reconnects |
+| `src/ui/proxy-stream.ts` | streamFn with CORS-proxy rewrite (clone-before-proxy) + getApiKey resolver races |
+| `src/pi-tools.ts` | Declares server tools to the browser agent; execute() → `/api/exec/tool` (NDJSON streaming for bash) |
+| `src/pi-import.ts` | pi config cache (`pi.modelsCache`, `window.__PI_PROVIDERS`), default-model pick |
+| `src/llm.ts` | Vendored `defaultConvertToLlm` (role filter) + system-notification → `<system>` user message |
+| `src/id.ts` | `makeId()` (randomUUID → getRandomValues v4) and `copyText()` (clipboard → execCommand) — secure-context fallbacks |
 | `src/diag.ts` + `diag-panel.tsx` | Client log ring (2000 entries), levels, FAB diagnostics drawer |
-| `src/ui/markdown.ts` (73 L) | marked(GFM) + hljs + DOMPurify (`FORBID_ATTR: style,id,name`), fence-language whitelist, 20k ReDoS cap |
+| `src/ui/markdown.ts` | marked(GFM) + hljs + DOMPurify (`FORBID_ATTR: style,id,name`), fence-language whitelist, 20k ReDoS cap |
 | `src/ui/settings.tsx`, `session-list.tsx`, `model-selector.tsx`, `system-prompt-dialog.tsx` | Dialogs (write the exact localStorage keys the runtime reads) |
 | `src/patches/*` | esbuild aliases: attachment-utils patch + stubs for dropped deps (docx/xlsx/jszip/mistral/model-discovery) |
 

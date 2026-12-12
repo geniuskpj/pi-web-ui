@@ -140,6 +140,12 @@ Boot output prints the actual PID, exact stop commands and the daily log path
 | `src/ui/` | Preact views: chat, composer, find, files, settings, terminal |
 | `src/*.ts` | client plumbing: boot, agent adapter, storage, sync, tools |
 
+## Releases
+
+Every push to `main`/`master` that passes CI publishes `pi-web-ui.tar.gz` (UI + server + production
+`node_modules`) to a GitHub Release tagged `build-<run>` — see [docs/release-notes.md](docs/release-notes.md)
+for what's in each release and how the notes are generated. Unpack, optional `.env`, `npm start`.
+
 ## Configuration
 
 | Env | Default | Purpose |

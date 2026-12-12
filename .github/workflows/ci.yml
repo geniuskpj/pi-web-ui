@@ -150,11 +150,10 @@ jobs:
         with:
           tag_name: build-${{ github.run_number }}
           name: pi web build ${{ github.run_number }}
-          body: |
-            Compiled pi web bundle and Node runtime for commit `${{ github.sha }}`.
-
-            All build-and-test matrix jobs passed on Ubuntu + Windows, Node 24 + 25.
-            Unpack, optionally copy `.env.example` to `.env`, then run `npm start`.
+          # The human-written section lives in docs/release-notes.md — keep it in
+          # sync when cutting a release. `generate_release_notes` appends the
+          # auto "What's Changed" list from merged PRs / pushed commits.
+          body_path: docs/release-notes.md
           files: release/pi-web-ui.tar.gz
           generate_release_notes: true
           make_latest: true

@@ -1,6 +1,6 @@
 # Client — main.tsx, chat.tsx, storage, sync, connectivity
 
-> Updated 2026-11-21 · See also: [architecture.md](architecture.md) (data flows, trust model) ·
+> Updated 2026-12-12 · See also: [architecture.md](architecture.md) (data flows, trust model) ·
 [server.md](server.md) (exec bridge, /ws/sync hub) · [terminal.md](terminal.md) (command bridge consumer)
 
 Covers `src/main.tsx`, `src/ui/chat.tsx`, `src/storage.ts`, `src/local-storage-backend.js`,
