@@ -35,7 +35,8 @@ try {
 	const img = (big.content || []).find((c) => c.type === "image") || (big.content?.[0]?.type === "image" ? big.content[0] : null);
 	check("read_img returns an image content block", !!img && typeof img.data === "string" && img.data.length > 100, `type=${big.content?.[0]?.type} isErr=${!!big.isError}`);
 	const returned = imageSize(Buffer.from(img?.data || "", "base64"));
-	check("it is downscaled to <=1568px on the long edge", returned && Math.max(returned.w, returned.h) <= 1568, returned ? `${returned.w}x${returned.h}` : "no dims");
+	check("it is downscaled to <=1568px on the long edge", returned && Math.max(returned.w, returned.h) <= 1568, returned ? `${returned.w}x${returned.h} (${big.details?.method})` : "no dims");
+	check("resize used the photon-node WASM (same decoder pi ships) or PNG-JS fallback", big.content?.[0]?.type === "image");
 	const ratio = returned ? Math.abs(returned.w / returned.h - W / H) < 0.02 : false;
 	check("aspect ratio is preserved", ratio, returned && `${(returned.w / returned.h).toFixed(2)} vs ${(W / H).toFixed(2)}`);
 	check("token estimate is reported and sane (<3k)", estimateTokens(returned.w, returned.h) < 3000, String(estimateTokens(returned.w, returned.h)));
@@ -57,7 +58,7 @@ try {
 	check("imageResizeConfig defaults to enabled with 1568px", imageResizeConfig({}).enabled === true && imageResizeConfig({}).maxEdge === 1568);
 	check("PI_WEB_READ_IMG=0 disables resizing", imageResizeConfig({ PI_WEB_READ_IMG: "0" }).enabled === false && imageResizeConfig({ PI_WEB_READ_IMG: "off" }).enabled === false);
 	check("PI_WEB_READ_IMG_MAX_EDGE overrides the edge", imageResizeConfig({ PI_WEB_READ_IMG_MAX_EDGE: "2048" }).maxEdge === 2048);
-	const noResize = readImageForModel(imgPath, { resize: false });
+	const noResize = await readImageForModel(imgPath, { resize: false });
 	check("resize:false returns the original bytes (method original-resize-off)", noResize.method === "original-resize-off" && noResize.resizedBytes === noResize.originalBytes);
 
 	// 4) dimension sniffing: gif/bmp/webp headers

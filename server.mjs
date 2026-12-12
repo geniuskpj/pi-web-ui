@@ -962,14 +962,14 @@ const builtinTools = [
 	},
 	{
 		name: "read_img", label: "Read image", source: "builtin",
-		description: "Read an IMAGE file the right way: downscaled (longest edge <= 1568px, or PI_WEB_READ_IMG_MAX_EDGE; disable with PI_WEB_READ_IMG=0 or resize:false) and returned as an actual image so the model's vision encoder sees it — never as base64 TEXT. Prefer this over read_file for png/jpg/jpeg/gif/webp/bmp; an 800KB photo otherwise costs ~120k tokens. No Python, no npm packages: OS-built-in resize (System.Drawing/sips) with a pure-JS PNG fallback. Parameters: path (required), maxEdge, quality (JPEG, default 80), resize (optional bool).",
+		description: "Read an IMAGE file the right way: downscaled (longest edge <= 1568px, or PI_WEB_READ_IMG_MAX_EDGE; disable with PI_WEB_READ_IMG=0 or resize:false) and returned as an actual image so the model's vision encoder sees it — never as base64 TEXT. Prefer this over read_file for png/jpg/jpeg/gif/webp/bmp; an 800KB photo otherwise costs ~120k tokens. Uses photon-node WASM (the same decoder pi-coding-agent bundles); no Python, no OS tools. Parameters: path (required), maxEdge, quality (JPEG, default 80), resize (optional bool).",
 		parameters: { type: "object", properties: { path: { type: "string", description: "image path (absolute or workspace-relative)" }, maxEdge: { type: "number", description: "longest edge in px (env PI_WEB_READ_IMG_MAX_EDGE overrides the default 1568)" }, quality: { type: "number", description: "JPEG quality 1-100, default 80" }, resize: { type: "boolean", description: "false keeps the original bytes (env PI_WEB_READ_IMG=0 disables resizing globally); default true" } }, required: ["path"] },
 		async execute(_id, params) {
 			const p = assertInsideRoots(params.path, { mustExist: true });
 			const st = fs.statSync(p);
 			if (st.size > 64 * 1024 * 1024) throw new Error("image too large (>64MB): " + p);
 			const maxEdge = Number(params.maxEdge) > 0 ? Math.max(128, Math.min(4096, Number(params.maxEdge))) : undefined; // undefined → env PI_WEB_READ_IMG_MAX_EDGE → 1568
-			const r = readImageForModel(p, { maxEdge, quality: Math.max(1, Math.min(100, Number(params.quality) || 80)), tmpDir: path.join(DATA_DIR, "tmp"), resize: params.resize === undefined ? undefined : !!params.resize });
+			const r = await readImageForModel(p, { maxEdge, quality: Math.max(1, Math.min(100, Number(params.quality) || 80)), resize: params.resize === undefined ? undefined : !!params.resize });
 			return {
 				content: [
 					{ type: "image", data: r.base64, mimeType: r.mimeType },
