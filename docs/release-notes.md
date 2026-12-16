@@ -1,17 +1,22 @@
 # Release notes — pi-web-ui
 
 > How releases work: on every push to `main`/`master`, once all CI matrix jobs (Ubuntu + Windows ×
-> Node 24/25) are green, `.github/workflows/ci.yml` builds `public/`, packages the server runtime
-> plus production `node_modules` as `pi-web-ui.tar.gz` and attaches it to a GitHub Release tagged
-> `build-<run_number>`. `softprops/action-gh-release` fills the body with this file
-> (`body_path`) **plus** GitHub's auto-generated "What's Changed" list from merged PRs / pushed
-> commits. Edit this file when a release is cut; the body of the previous release stays in the
-> GitHub Releases tab.
+> Node 24/25) are green, `.github/workflows/ci.yml` builds `public/` in a two-leg release job and
+> attaches **two** archives to the GitHub Release tagged `build-<run_number>`:
+> `pi-web-ui.tar.gz` (Linux/macOS) and `pi-web-ui-windows.zip` (Windows). Both contain the built
+> bundle, the Node server runtime and production `node_modules`. `softprops/action-gh-release` fills
+> the body with this file (`body_path`) **plus** GitHub's auto-generated "What's Changed" list from
+> merged PRs / pushed commits. Edit this file when a release is cut; the body of the previous
+> release stays in the GitHub Releases tab.
 
 Install:
 
 ```bash
+# Linux/macOS
 tar -xzf pi-web-ui.tar.gz && cd pi-web-ui
+# Windows (PowerShell)
+Expand-Archive pi-web-ui-windows.zip; cd pi-web-ui   # or right-click → Extract All
+
 cp .env.example .env       # optional — every value has a default; PI_DIR defaults to ~/.pi
 npm start                  # build is already in the archive; no npm install needed
 ```
@@ -51,8 +56,16 @@ npm start                  # build is already in the archive; no npm install nee
   ~2k tokens, not ~120k; `read_file` refuses raw images.
 - Settings → API keys now writes `.pi/auth.json` atomically (token-required), so a key typed in the
   UI immediately enables the provider; a **remove** button drops it again.
-- CI runs on Node 24 + 25; release job publishes `pi-web-ui.tar.gz` (UI + server + production
-  `node_modules`) to a GitHub Release on every green push to `main`.
+- CI runs on Node 24 + 25; release job publishes **two** archives — `pi-web-ui.tar.gz` (Linux/macOS)
+  and `pi-web-ui-windows.zip` (Windows) — UI + server + production `node_modules` — to a GitHub
+  Release on every green push to `main`.
+- `PI_WEB_DISABLED_TOOLS`: comma-separated tool names to hide entirely — built-ins, extension tools
+  and the `subagent` tool (e.g. `PI_WEB_DISABLED_TOOLS=bash,fetch`). The special name `arena` also
+  disables arena.ai as a peer backend. Applied after the `PI_WEB_TOOLS` allowlist. Lets a locked-down
+  machine (e.g. no arena access) opt out cleanly instead of failing at call time.
+- `engines` now requires Node ≥ 24 (24 and 25 are the only tested/supported versions).
+- Retry button now shows on user-stopped runs too (previously hidden for `stopReason: "aborted"`);
+  the server has always been able to retry an aborted tail (`_dropFailedTail`), only the UI hid it.
 
 ## Recently committed (not yet in a tagged release)
 
