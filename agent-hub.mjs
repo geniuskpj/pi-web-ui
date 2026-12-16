@@ -140,10 +140,9 @@ const serializeConversation = (messages) => {
 };
 
 export class AgentHub {
-	constructor({ modelsStore, getAuth, persist, broadcast, getTools, getSystemPrompt, defaultModelId, onRuntimeChange, loadMessages, summarize, backupMirror, versions, mediaDir, getRoles, peerLimits, arena, arenaDisabledReason = null, llmConcurrency }) {
+	constructor({ modelsStore, getAuth, persist, broadcast, getTools, getSystemPrompt, defaultModelId, onRuntimeChange, loadMessages, summarize, backupMirror, versions, mediaDir, getRoles, peerLimits, arena, llmConcurrency }) {
 		this.modelsStore = modelsStore;
 		this.getAuth = getAuth;
-		this.arenaDisabledReason = arenaDisabledReason;
 		this.persist = persist; // async (id, data, metadata) — worker store (atomic)
 		// optional store READ accessor (server.mjs wires storeOp("get")): lets
 		// forkSession self-hydrate a cold session (hub restart, no attach yet)
@@ -485,7 +484,7 @@ export class AgentHub {
 		const spec = parseModelSpec(model) || parseModelSpec(role.model) || parseModelSpec(parent.agent.state.model?.id);
 		// refuse BEFORE creating a child nobody can run: an arena spec needs the CDP bridge
 		if (spec?.kind === "arena" && !this.arena) {
-			return { ok: false, reason: this.arenaDisabledReason || "arena peers need the CDP bridge: open arena.ai in the debugged browser (logged in) or set PI_WEB_ARENA_BRIDGE" };
+			return { ok: false, reason: "arena peers need the CDP bridge: open arena.ai in the debugged browser (logged in) or set PI_WEB_ARENA_BRIDGE" };
 		}
 		const spawned = this.peers.spawn({ parentId, role, task, model: spec?.spec || null, thinking, depth });
 		if (!spawned.ok) return spawned;
@@ -508,7 +507,7 @@ export class AgentHub {
 		// — the bridge cannot call tools, and the streamFn prepends that fact to the prompt.
 		const spec = parseModelSpec(peer.model);
 		const isArena = spec?.kind === "arena";
-		if (isArena && !this.arena) return { status: "error", error: this.arenaDisabledReason || "arena peers need the CDP bridge (open arena.ai in the debugged browser, or set PI_WEB_ARENA_BRIDGE)", summary: "", usage: { input: 0, output: 0, cost: 0 }, turns: 0, sessionId: null };
+		if (isArena && !this.arena) return { status: "error", error: "arena peers need the CDP bridge (open arena.ai in the debugged browser, or set PI_WEB_ARENA_BRIDGE)", summary: "", usage: { input: 0, output: 0, cost: 0 }, turns: 0, sessionId: null };
 		const childId = crypto.randomUUID();
 		const entry = this.getSession(childId, {
 			...(isArena ? { model: arenaModel(spec.slug), streamFn: makeArenaStreamFn({ bridge: this.arena, slug: spec.slug, log: (m) => console.log(m) }) } : {}),

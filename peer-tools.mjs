@@ -137,7 +137,7 @@ export function createPeerIntegration({ hub, usableTools, piDir, workspaceDir, e
 				if (action === "list") {
 					// an unreadable role file is REPORTED as such, never printed as a half-built row; and the
 					// model should not pick a backend that cannot run on this machine
-					const arena = await (hubRef().arena?.available?.() ?? Promise.resolve({ ok: false, reason: hubRef().arenaDisabledReason || "no arena bridge configured" }));
+					const arena = await (hubRef().arena?.available?.() ?? Promise.resolve({ ok: false, reason: "no arena bridge configured" }));
 					const lines = catalog().map((r) => (r.error
 						? `- ${r.name}: ${r.error}`
 						: `- ${r.name} (${r.acceptanceRole}${r.model ? `, ${r.model}` : ""}) — ${r.description || "(no description)"} [${r.tools} tools]`));
