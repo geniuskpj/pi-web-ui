@@ -471,7 +471,9 @@ function AssistantBubble({
 					{showScheduledRetry && (
 						<RetryCountdown retryState={retryState} onCancel={onCancelRetry} onRetryNow={onRetryNow || onRetry} />
 					)}
-					{!streaming && message.stopReason === "error" && isLast && !showScheduledRetry && (
+					{/* aborted runs (user pressed Stop) get the same Retry: the hub drops the aborted
+					    assistant tail and continues from the failure point (agent-hub _dropFailedTail) */}
+					{!streaming && (message.stopReason === "error" || message.stopReason === "aborted") && isLast && !showScheduledRetry && (
 						<>
 							{retryState?.state === "given-up" && retryState.note && <span class="pw-retry-giveup-note">{retryState.note}</span>}
 							{onRetry && (
