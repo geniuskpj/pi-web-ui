@@ -170,6 +170,13 @@ its model mid-refresh never sees a half-built catalog).
   real signatures are still preserved whenever present. Tests: `npm run test:google`,
   `npm run test:catalog`; live `models/gemini-3.5-flash-lite` and an unsigned `default_api:exa_search`
   follow-up both succeeded.
+- **Disabled tools (2026-12-12)**: `PI_WEB_DISABLED_TOOLS` (default none) — comma-separated tool names,
+  case-insensitive, hidden everywhere: the `/api/exec/tools` listing, `/api/exec/tool` execution,
+  the peer tool list, and the `subagent` tool for the chat agent. Accepts built-ins (`bash`, `fetch`,
+  `read_file`, `read_img`, `write_file`, `edit`), extension tool names, and the special name `arena`,
+  which additionally disables arena.ai as a peer backend (the `arena/<slug>` model selector disappears
+  from the subagent tool, and spawns are refused with the reason). Applied AFTER the `PI_WEB_TOOLS`
+  allowlist, so the two compose: `PI_WEB_TOOLS=bash,fetch` + `PI_WEB_DISABLED_TOOLS=fetch` ⇒ bash only.
 - **Blocked providers (2026-12-06)**: `PI_WEB_BLOCKED_PROVIDERS` (default `github-copilot`, `none` to disable)
   removes a provider from the catalog entirely — picker AND hub map. github-copilot's `models-store.json`
   cache entry carries model ids that collide with other providers (e.g. `gemini-3.8-flash`,
@@ -693,7 +700,8 @@ socket as `{type:"peer", peer}` frames (rate-limited ≤1/250 ms; terminal ones 
 **Caps** (before an Agent is constructed, `PI_WEB_PEERS=off` removes the tool entirely): depth 1 (peers
 cannot spawn peers), 3 concurrent per parent, 6 globally, 24 spawns per parent session (cumulative, in
 the journal — a restart cannot reset it), 10 min wall clock, 40 turns / 200k tokens per peer. Over-budget
-is a terminal error result, never a hang. `PI_WEB_TOOLS` stays the outer per-tool gate.
+is a terminal error result, never a hang. `PI_WEB_TOOLS` stays the outer per-tool gate, and
+`PI_WEB_DISABLED_TOOLS=arena` disables arena peers on machines where the bridge must not run.
 
 **Roles on disk**: `/api/peer/roles` lists them (name, description, acceptanceRole, effective tool count,
 model, source) so the UI can offer a picker; a workspace `.pi/agents/<role>.md` overrides the global one,

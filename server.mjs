@@ -100,6 +100,12 @@ const DATA_DIR = path.resolve(process.env.PI_WEB_DATA_DIR || path.join(__dirname
 const PORT = Number(process.env.PORT || process.env.PI_WEB_PORT || 8787);
 const HOST = process.env.HOST || process.env.PI_WEB_HOST || "0.0.0.0";
 const TOKEN = process.env.PI_WEB_TOKEN || "";
+// Comma-separated list of tool names to HIDE completely — applies to built-ins, extension tools
+// and the `subagent` tool alike (e.g. PI_WEB_DISABLED_TOOLS=arena,bash). The special name `arena`
+// additionally disables arena.ai as a peer backend. PI_WEB_TOOLS (allowlist) stays as-is and is
+// applied first; both are optional — an absent var changes nothing.
+const DISABLED_TOOLS = new Set((process.env.PI_WEB_DISABLED_TOOLS || "").split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
+const toolDisabled = (name) => DISABLED_TOOLS.has(String(name || "").toLowerCase());
 const DEBUG = process.env.PI_WEB_DEBUG === "1" || process.argv.includes("--debug");
 const BOOT_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 const BUILD_ID = (fs.readdirSync(PUBLIC + "/assets").find((f) => /^app-[A-Z0-9]+\.js$/.test(f)) || "unknown").replace(".js", "");
@@ -1634,7 +1640,7 @@ function runRgSearch(c, { q, dir, maxPerFile, cap, started }) {
 app.get("/api/exec/tools", (c) => {
 	if (TOKEN) { const t = c.req.header("x-pi-web-token"); if (t !== TOKEN) return c.json({ error: "unauthorized" }, 401); }
 	const allow = (process.env.PI_WEB_TOOLS || "").split(",").map((s) => s.trim()).filter(Boolean); // optional per-tool allowlist
-	const all = [...builtinTools, ...extensionTools].filter((t) => !allow.length || allow.includes(t.name)).map(({ execute, ...rest }) => ({ stream: rest.name === "bash",
+	const all = [...builtinTools, ...extensionTools].filter((t) => (!allow.length || allow.includes(t.name)) && !toolDisabled(t.name)).map(({ execute, ...rest }) => ({ stream: rest.name === "bash",
 		...rest,
 		description: typeof rest.description === "function" ? rest.description() : rest.description,
 	}));
@@ -1656,7 +1662,7 @@ app.post("/api/exec/tool", async (c) => {
 	if (!toolParams || typeof toolParams !== "object" || Array.isArray(toolParams)) toolParams = toolParams ? { value: toolParams } : {};
 	const allow = (process.env.PI_WEB_TOOLS || "").split(",").map((s) => s.trim()).filter(Boolean);
 	const tool = [...builtinTools, ...extensionTools].find((t) => t.name === name);
-	if (!tool || (allow.length && !allow.includes(name))) return c.json({ content: [{ type: "text", text: `unknown or disallowed tool: ${name}` }] }, 404);
+	if (!tool || (allow.length && !allow.includes(name)) || toolDisabled(tool.name)) return c.json({ content: [{ type: "text", text: `unknown or disallowed tool: ${name}` }] }, 404);
 	// audit trail for the highest-trust surface in the stack (sonnet review):
 	// timestamp, tool, trimmed params — outcome amended after execution; surfaced
 	// via /api/debug/state
@@ -2252,17 +2258,18 @@ const DR_DEBUG = process.env.PI_WEB_DATA_REDUCTION_DEBUG === "1";
  */
 const PEERS_ENABLED = !["0", "off", "false"].includes(String(process.env.PI_WEB_PEERS || "").toLowerCase());
 // the arena bridge: resolved lazily, never at boot (a missing checkout must not stop the server)
-const arenaBridge = createArenaBridge({ repoRoot: __dirname, log: (m) => console.log(m) });
+const ARENA_DISABLED = toolDisabled("arena");
+const arenaBridge = ARENA_DISABLED ? null : createArenaBridge({ repoRoot: __dirname, log: (m) => console.log(m) });
 
 const peerIntegration = createPeerIntegration({
 	hub: () => agentHub,
 	usableTools: () => {
 		const allow = (process.env.PI_WEB_TOOLS || "").split(",").map((t) => t.trim()).filter(Boolean);
-		return [...builtinTools, ...extensionTools].filter((t) => !allow.length || allow.includes(t.name));
+		return [...builtinTools, ...extensionTools].filter((t) => (!allow.length || allow.includes(t.name)) && !toolDisabled(t.name));
 	},
 	piDir: PI_DIR,
 	workspaceDir: WORKSPACE_DIR,
-	enabled: PEERS_ENABLED,
+	enabled: PEERS_ENABLED && !toolDisabled("subagent"),
 	log: (m) => console.log(m),
 });
 
@@ -2318,6 +2325,7 @@ const agentHub = new AgentHub({
 	getRoles: (name) => peerIntegration.resolvePeerRole(name),
 	// arena peers: the SAME spawnPeer/_runPeer path, with lib/arena-stream.mjs as the model backend
 	arena: arenaBridge,
+	arenaDisabledReason: ARENA_DISABLED ? "arena peers are disabled on this machine (PI_WEB_DISABLED_TOOLS=arena)" : null,
 	// store READ accessor: forkSession self-hydrates cold sessions (hub restart,
 	// no attach yet) straight from the JSONL mirror
 	loadMessages: async (id) => { try { const j = await storeOp("get", { id }); return j?.messages?.length ? { messages: j.messages, metadata: j.metadata } : null; } catch { return null; } },
