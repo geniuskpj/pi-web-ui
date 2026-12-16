@@ -2248,9 +2248,12 @@ const DR_DEBUG = process.env.PI_WEB_DATA_REDUCTION_DEBUG === "1";
 /**
  * PEER INTEGRATION (plan-subagents.md). `hub: () => agentHub` is lazy on purpose: the tools are built
  * when a session's Agent is constructed, which is always after the hub exists. PI_WEB_PEERS=off removes
- * the `subagent` tool entirely (PI_WEB_TOOLS remains the outer, per-tool gate).
+ * the `subagent` tool entirely; setting PI_WEB_TOOLS without `subagent` in it removes it too.
  */
 const PEERS_ENABLED = !["0", "off", "false"].includes(String(process.env.PI_WEB_PEERS || "").toLowerCase());
+// the PI_WEB_TOOLS allowlist applies to the subagent tool too — omitting it disables peers
+const TOOLS_ALLOW = (process.env.PI_WEB_TOOLS || "").split(",").map((t) => t.trim().toLowerCase()).filter(Boolean);
+const SUBAGENT_ALLOWED = TOOLS_ALLOW.length === 0 || TOOLS_ALLOW.includes("subagent");
 // the arena bridge: resolved lazily, never at boot (a missing checkout must not stop the server)
 const arenaBridge = createArenaBridge({ repoRoot: __dirname, log: (m) => console.log(m) });
 
@@ -2262,7 +2265,7 @@ const peerIntegration = createPeerIntegration({
 	},
 	piDir: PI_DIR,
 	workspaceDir: WORKSPACE_DIR,
-	enabled: PEERS_ENABLED,
+	enabled: PEERS_ENABLED && SUBAGENT_ALLOWED,
 	log: (m) => console.log(m),
 });
 

@@ -193,8 +193,7 @@ Precedence: exported shell env > `.env` next to `server.mjs` > built-in defaults
 | `PORT` / `PI_WEB_PORT` | `8787` | HTTP port |
 | `HOST` / `PI_WEB_HOST` | `0.0.0.0` | listen address |
 | `PI_WEB_TOKEN` | auto-generated | blanket gate for every `/api/*` + `/ws/*` call from non-loopback peers; generated on first boot, persisted to `data/auth-token.txt` |
-| `PI_WEB_TOOLS` | all | comma-separated allowlist for exec-bridge tools |
-| `PI_WEB_DISABLED_TOOLS` | (none) | comma-separated tool names to hide entirely — built-ins, extension tools and the `subagent` tool (e.g. `bash,fetch`); case-insensitive. The special name `arena` also disables the arena.ai peer backend. Applied after the `PI_WEB_TOOLS` allowlist |
+| `PI_WEB_TOOLS` | all | comma-separated allowlist for exec-bridge tools. Omit a name to disable that tool — including `subagent` (removes the whole peer/arena path) |
 | `PI_WEB_BASH` / `PI_WEB_BASH_SHELL` | on / `C:\Git\usr\bin\bash.exe` | bash tool on/off + shell path |
 | `PI_WEB_DEBUG` | off | verbose server logging |
 | `PI_WEB_LOG_DIR` | `<PI_WEB_DATA_DIR>/logs` | console tee target: daily `server-YYYYMMDD.log` (ISO timestamps + info/warn/error); a broken dir falls back to console-only |

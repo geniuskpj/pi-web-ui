@@ -159,7 +159,7 @@ each release and how the notes are generated. Unpack, optional `.env`, `npm star
 | `PI_WEB_SHUTDOWN_TIMEOUT_MS` | `15000` | whole-shutdown watchdog (1–120s) |
 | `PI_WEB_LLM_CONCURRENCY` | `2` | max in-flight LLM calls across sessions (`0` = unlimited); avoids shared-router queue 503s |
 | `PI_WEB_BLOCKED_PROVIDERS` | `github-copilot` | providers excluded from the catalog entirely (`none` = none blocked) |
-| `PI_WEB_DISABLED_TOOLS` | (none) | comma-separated tool names to hide (`bash`, `fetch`, `subagent`, …); `arena` additionally disables arena.ai peers |
+| `PI_WEB_TOOLS` | all | comma-separated tool names to enable; omit a name to disable that tool (e.g. drop `subagent` to disable peers/arena; `PI_WEB_PEERS=off` disables all peers) |
 
 Full table: [`docs/architecture.md`](docs/architecture.md) §Environment.
 
