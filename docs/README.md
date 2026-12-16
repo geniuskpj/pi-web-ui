@@ -18,7 +18,8 @@
 5. **[features.md](features.md)** — per-feature implementation notes (versions, retry/auto-retry,
    compact, fetch tool, cdp-open, terminal dock, bundling, extensions + tools).
 6. **[release-notes.md](release-notes.md)** — what the current/last release contains; what is uncommitted;
-   how CI publishes `pi-web-ui.tar.gz` to GitHub Releases on every green push to `main`.
+   how CI publishes `pi-web-ui.tar.gz` (Linux/macOS) and `pi-web-ui-windows.zip` (Windows)
+   to GitHub Releases on every green push to `main`.
 7. **[lessons.md](lessons.md)** — vendored-code contracts to re-check on upstream bumps, debugging
    patterns, standing architecture decisions, incident lessons.
 

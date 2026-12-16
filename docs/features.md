@@ -13,10 +13,10 @@ live here verbatim — nothing was rewritten in the move.
   ignore `overrides` with `file:` specifiers, so the bundle must not depend on how npm
   resolved them (otherwise the build pulls in the real SDKs and their missing transitive
   deps, e.g. `@opentelemetry/api`, and fails — that is what broke CI on node 18/20/22).
-- **Node ≥ 22** (`engines` in package.json; 18/20 are EOL — 18 never worked, `npm run
-  build` fails there because npm 9 drops the file: overrides). CI: `.github/workflows/ci.yml`
-  runs node 24 + 25 on ubuntu + windows — `npm ci` → `typecheck` → `build` → the hermetic
-  suites (store, runtime, ssrf, retry, security-gates). The real-LLM suites
+- **Node ≥ 24** (`engines` in package.json). Node 24 and 25 are the only tested/supported versions;
+  22 is untested and unsupported (18/20 never worked — npm 9 drops the file: overrides).
+  CI: `.github/workflows/ci.yml` runs node 24 + 25 on ubuntu + windows — `npm ci` → `typecheck` →
+  `build` → the hermetic suites (store, runtime, ssrf, retry, security-gates). The real-LLM suites
   (`test:agent`, `test:steer`, `test:killstop`) and the Windows/pty-specific `term-smoke`
   stay opt-in; `compact`/`fork`/`shutdown` need a bash/pty host, so they are local too.
 - **Theme variables** come from the vendored `public/assets/app.css` (pi-web-ui's compiled

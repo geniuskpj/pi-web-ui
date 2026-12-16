@@ -110,13 +110,26 @@ jobs:
           npm run test:reduce-e2e
           npm run test:media-e2e
 
-  # Publish a compiled artifact ONLY after every matrix job is green, and only on a
-  # direct push to main/master (never on a pull request). The archive contains the
-  # built public/ bundle + the Node server/runtime, so npm ci && npm start runs it.
+  # Publish compiled artifacts ONLY after every matrix job is green, and only on a
+  # direct push to main/master (never on a pull request). Two archives in the SAME
+  # release: linux tar.gz (unchanged name, existing docs/links keep working) and a
+  # Windows .zip (what Windows users expect). The archives carry the built public/
+  # bundle + the Node server/runtime + production node_modules.
   release:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, artifact: pi-web-ui.tar.gz, packer: tar }
+          - { os: windows-latest, artifact: pi-web-ui-windows.zip, packer: zip }
+    runs-on: ${{ matrix.os }}
     needs: build-and-test
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    # both legs upload to the same tag — serialize them so the create-vs-append
+    # race inside action-gh-release cannot happen (the second leg appends its file)
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write # required to create the GitHub Release + upload its asset
     steps:
@@ -134,10 +147,11 @@ jobs:
           # ship production node_modules so the archive runs without npm install
           npm prune --omit=dev
 
-      - name: "Package the compiled UI + runtime + production node_modules"
+      - name: "Package the compiled UI + runtime + production node_modules (tar.gz)"
+        if: matrix.packer == 'tar'
         run: |
           mkdir -p release
-          tar -czf release/pi-web-ui.tar.gz \
+          tar -czf release/${{ matrix.artifact }} \
             public \
             lib \
             node_modules \
@@ -145,7 +159,15 @@ jobs:
             peer-supervisor.mjs peer-tools.mjs stop.mjs \
             package.json package-lock.json README.md .env.example docs
 
-      - name: "Create GitHub Release and upload pi-web-ui.tar.gz"
+      - name: "Package the compiled UI + runtime + production node_modules (zip)"
+        if: matrix.packer == 'zip'
+        shell: pwsh
+        run: |
+          $paths = @('public','lib','node_modules','server.mjs','agent-hub.mjs','terminal-hub.mjs','session-worker.mjs','session-id.mjs','peer-supervisor.mjs','peer-tools.mjs','stop.mjs','package.json','package-lock.json','README.md','.env.example','docs')
+          New-Item -ItemType Directory -Force release | Out-Null
+          Compress-Archive -Path $paths -DestinationPath "release/${{ matrix.artifact }}" -Force
+
+      - name: "Create GitHub Release and upload ${{ matrix.artifact }}"
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
@@ -154,7 +176,7 @@ jobs:
           # sync when cutting a release. `generate_release_notes` appends the
           # auto "What's Changed" list from merged PRs / pushed commits.
           body_path: docs/release-notes.md
-          files: release/pi-web-ui.tar.gz
+          files: release/${{ matrix.artifact }}
           generate_release_notes: true
           make_latest: true
           fail_on_unmatched_files: true

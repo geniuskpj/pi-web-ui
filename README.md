@@ -142,9 +142,10 @@ Boot output prints the actual PID, exact stop commands and the daily log path
 
 ## Releases
 
-Every push to `main`/`master` that passes CI publishes `pi-web-ui.tar.gz` (UI + server + production
-`node_modules`) to a GitHub Release tagged `build-<run>` — see [docs/release-notes.md](docs/release-notes.md)
-for what's in each release and how the notes are generated. Unpack, optional `.env`, `npm start`.
+Every push to `main`/`master` that passes CI publishes two artifacts (UI + server + production
+`node_modules`) to a GitHub Release tagged `build-<run>`: `pi-web-ui.tar.gz` (Linux/macOS) and
+`pi-web-ui-windows.zip` (Windows). See [docs/release-notes.md](docs/release-notes.md) for what's in
+each release and how the notes are generated. Unpack, optional `.env`, `npm start`.
 
 ## Configuration
 
@@ -158,6 +159,7 @@ for what's in each release and how the notes are generated. Unpack, optional `.e
 | `PI_WEB_SHUTDOWN_TIMEOUT_MS` | `15000` | whole-shutdown watchdog (1–120s) |
 | `PI_WEB_LLM_CONCURRENCY` | `2` | max in-flight LLM calls across sessions (`0` = unlimited); avoids shared-router queue 503s |
 | `PI_WEB_BLOCKED_PROVIDERS` | `github-copilot` | providers excluded from the catalog entirely (`none` = none blocked) |
+| `PI_WEB_DISABLED_TOOLS` | (none) | comma-separated tool names to hide (`bash`, `fetch`, `subagent`, …); `arena` additionally disables arena.ai peers |
 
 Full table: [`docs/architecture.md`](docs/architecture.md) §Environment.
 
