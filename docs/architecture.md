@@ -51,6 +51,7 @@ Browser (any device)                 Node server (:8787)
 | `peer-tools.mjs` | server wiring: role files from disk, per-session tool list, the bound `subagent` tool |
 | `src/image-encode.ts` | browser-side encode (`encodeForModel`: decide → capped decode → plan → webp/jpeg) + binary upload (`uploadImage`) |
 | `lib/display-gate.mjs` | which user turns a large session shows (seq-space gate) |
+| `lib/thinking-levels.mjs` | model `thinkingLevelMap` → composer/Settings efforts + restore/model-switch clamping |
 | `lib/turn-timing.mjs` | opt-in `PI_WEB_TIMING=1` turn timeline (fetch headers/first chunk + hub stages) |
 | `build.mjs` | esbuild bundle (`app-[hash].js`), hljs→lib/common alias, manifest.json, .br/.gz precompression, stale-bundle pruning |
 | `vendor-wterm.mjs` | Downloads prebuilt `@wterm/dom`+`@wterm/core` npm tarballs, esbuild-bundles one ESM file into `public/vendor/wterm/` |

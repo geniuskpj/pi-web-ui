@@ -25,6 +25,7 @@ import { peerStarted, peerEnded, appendJournal, danglingSpawns, peerView, buildP
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { streamGoogle } from "./lib/google-generative.mjs";
 import { AUTO_RETRY_DEFAULTS, retryWaitMs } from "./lib/retry-policy.mjs";
+import { clampThinkingLevelForModel } from "./lib/thinking-levels.mjs";
 import crypto from "node:crypto";
 
 const HOT_AGENT_CAP = 10;
@@ -268,7 +269,7 @@ export class AgentHub {
 			const rememberStreamFn = effectiveStreamFn;
 			// a PEER starts from its role's system prompt and its role's tool set — the two things that
 			// make it a peer rather than a second chat
-			const level = thinkingLevel || role?.thinking || "high";
+			const level = clampThinkingLevelForModel(model, thinkingLevel || role?.thinking || "high");
 			const isPeer = !!role;
 			// the server resolves this (lib/system-prompt.mjs): a prompt FILE when one is
 			// configured, otherwise a built-in prompt composed in code — so this is never
@@ -359,6 +360,7 @@ export class AgentHub {
 		const queue = (entry.buffer = []); // emit path buffers while non-null
 		const state = {
 			exists: true,
+			title: this._sessionTitle(sessionId),
 			messages: entry.agent.state.messages,
 			model: entry.agent.state.model,
 			thinkingLevel: entry.agent.state.thinkingLevel,
@@ -1277,7 +1279,9 @@ export class AgentHub {
 		const model = this._getModel(modelId, provider);
 		if (model) {
 			entry.agent.state.model = model;
+			entry.agent.state.thinkingLevel = clampThinkingLevelForModel(model, entry.agent.state.thinkingLevel);
 			entry.model = model;
+			entry.thinkingLevel = entry.agent.state.thinkingLevel;
 			this.persistSession(sessionId, true);
 		}
 		return !!model;
@@ -1287,8 +1291,9 @@ export class AgentHub {
 		// getSession (not sessions.get): a FRESH session has no store entry yet —
 		// the old unguarded sessions.get crashed on entry.agent (2026-10-21 e2e)
 		const entry = this.getSession(sessionId);
-		entry.agent.state.thinkingLevel = level;
-		entry.thinkingLevel = level;
+		const clamped = clampThinkingLevelForModel(entry.agent.state.model, level);
+		entry.agent.state.thinkingLevel = clamped;
+		entry.thinkingLevel = clamped;
 	}
 
 	/** Subscribe to a session's events (for SSE clients). Returns unsubscribe —
@@ -1466,15 +1471,26 @@ export class AgentHub {
 		return { hash, bytes: buf.length, persisted: !!entry?.persisted };
 	}
 
+	/** The title belongs to the session, not to whichever tail a client loaded.
+	 *  Legacy mirrors without a usable title derive it once from the FULL transcript. */
+	_sessionTitle(sessionId) {
+		const entry = this.sessions.get(sessionId);
+		if (!entry) return null;
+		const titleIsBad = !entry.title || entry.title === "Session" || entry.title === "Fork" || /^## Conversation summary \(auto-compacted\)/.test(entry.title);
+		if (titleIsBad && entry.agent.state.messages.some((m) => m.role === "user")) this._buildMetadata(sessionId);
+		return entry.title || null;
+	}
+
 	getState(sessionId) {
 		const entry = this.sessions.get(sessionId);
 		if (!entry) {
 			const model = this._defaultModel();
-			return { exists: false, messages: [], model, thinkingLevel: "high", isStreaming: false, streamingMessage: null, pendingToolCalls: [] };
+			return { exists: false, title: null, messages: [], model, thinkingLevel: "high", isStreaming: false, streamingMessage: null, pendingToolCalls: [] };
 		}
 		const state = entry.agent.state;
 		const payload = {
 			exists: true,
+			title: this._sessionTitle(sessionId),
 			messages: this.redactMessages(state.messages),
 			model: state.model,
 			thinkingLevel: state.thinkingLevel,
@@ -1536,7 +1552,10 @@ export class AgentHub {
 						if (gone.length) console.warn(`[agent-hub] ${sessionId.slice(0, 8)}: ${gone.length} image(s) have no bytes on the server (browser retention or media GC) — the owning device must re-attach them`);
 						entry.hydrated = true;
 						if (stored.metadata?.modelId) { const m = this._getModel(stored.metadata.modelId); if (m) entry.agent.state.model = m; }
-						if (stored.metadata?.thinkingLevel) entry.agent.state.thinkingLevel = stored.metadata.thinkingLevel;
+						if (stored.metadata?.thinkingLevel) {
+							entry.agent.state.thinkingLevel = clampThinkingLevelForModel(entry.agent.state.model, stored.metadata.thinkingLevel);
+							entry.thinkingLevel = entry.agent.state.thinkingLevel;
+						}
 						if (stored.metadata?.title) entry.title = stored.metadata.title;
 						// the sticky retention travels with the session, or an eviction would put the next write
 						// back on disk (grok review 2026-10-28, I3)

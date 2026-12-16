@@ -2665,6 +2665,7 @@ function agentConn(ws) {
 						agentHub.getSession(currentSession, {
 							modelId: prev.metadata.modelId,
 							thinkingLevel: prev.metadata.thinkingLevel,
+							title: prev.metadata.title,
 							messages: prev.messages,
 							rewriteSeq: prev.metadata.rewriteSeq,
 							rewrittenFrom: prev.metadata.rewrittenFrom,
@@ -3013,7 +3014,7 @@ app.get("/api/agent/session/:id", async (c) => {
 		if (!agentHub.has(id)) {
 			const stored = await storeOp("get", { id });
 			if (stored?.metadata && stored?.messages) {
-				agentHub.getSession(id, { modelId: stored.metadata.modelId, thinkingLevel: stored.metadata.thinkingLevel, messages: stored.messages, rewriteSeq: stored.metadata.rewriteSeq, rewrittenFrom: stored.metadata.rewrittenFrom });
+				agentHub.getSession(id, { modelId: stored.metadata.modelId, thinkingLevel: stored.metadata.thinkingLevel, title: stored.metadata.title, messages: stored.messages, rewriteSeq: stored.metadata.rewriteSeq, rewrittenFrom: stored.metadata.rewrittenFrom });
 			}
 		}
 		if (metaOnly) {
@@ -3093,7 +3094,7 @@ app.get("/api/agent/session/:id/range", async (c) => {
 		if (!agentHub.has(id)) {
 			const stored = await storeOp("get", { id });
 			if (stored?.metadata && stored?.messages) {
-				agentHub.getSession(id, { modelId: stored.metadata.modelId, thinkingLevel: stored.metadata.thinkingLevel, messages: stored.messages, rewriteSeq: stored.metadata.rewriteSeq, rewrittenFrom: stored.metadata.rewrittenFrom });
+				agentHub.getSession(id, { modelId: stored.metadata.modelId, thinkingLevel: stored.metadata.thinkingLevel, title: stored.metadata.title, messages: stored.messages, rewriteSeq: stored.metadata.rewriteSeq, rewrittenFrom: stored.metadata.rewrittenFrom });
 			}
 		}
 		const tailBytes = Number(c.req.query("tailBytes")) || 0;
@@ -3151,7 +3152,7 @@ app.post("/api/agent/session", async (c) => {
 		const body = await c.req.json();
 		const sessionId = String(body?.sessionId || crypto.randomUUID());
 		const messages = Array.isArray(body?.messages) ? body.messages : undefined;
-		agentHub.getSession(sessionId, { modelId: body?.modelId, thinkingLevel: body?.thinkingLevel, messages });
+		agentHub.getSession(sessionId, { modelId: body?.modelId, thinkingLevel: body?.thinkingLevel, title: body?.title, messages });
 		if (messages?.length) agentHub.persistSession(sessionId, true); // migrate a local-only copy (grok r3 Q2)
 		return c.json({ sessionId });
 	} catch (err) { return c.json({ error: err.message }, 500); }
@@ -3173,7 +3174,7 @@ app.get("/api/agent/events", async (c) => {
 	if (!agentHub.has(sessionId)) {
 		const stored = await storeOp("get", { id: sessionId });
 		if (stored?.metadata && stored?.messages) {
-			agentHub.getSession(sessionId, { modelId: stored.metadata.modelId, thinkingLevel: stored.metadata.thinkingLevel, messages: stored.messages });
+			agentHub.getSession(sessionId, { modelId: stored.metadata.modelId, thinkingLevel: stored.metadata.thinkingLevel, title: stored.metadata.title, messages: stored.messages });
 		}
 	}
 	const stream = new ReadableStream({

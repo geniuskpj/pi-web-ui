@@ -182,6 +182,13 @@ its model mid-refresh never sees a half-built catalog).
   survive. A provider whose models are empty everywhere is dropped (it was the “provider with an empty
   list” bug — e.g. a store entry for `google` with zero cached models, which now shows the 24 builtin
   ones). Provider `baseUrl` is pushed down onto models that lack one (pi does the same).
+- **Thinking effort metadata is preserved end to end**: `thinkingLevelMap` reaches the picker and hub.
+  `lib/thinking-levels.mjs` filters `null` entries, keeps omitted `off`…`high` defaults, and makes
+  `xhigh`/`max` opt-in. No map keeps the web UI's existing six choices (`off`…`xhigh`). Session restore,
+  model changes and `setThinkingLevel()` clamp to a supported effort instead of leaving an invalid one.
+- **Sticky titles cross the WS boundary**: cold hydration passes mirror `title`, and attach/getState
+  include it independently of the tail window. Legacy mirrors without one derive once from the FULL
+  initial transcript; compaction keeps that title instead of using a visible turn or summary heading.
 - **`models.json` is parsed TOLERANTLY** (`readJsonTolerant`): `//` + `/* */` comments and trailing
   commas are stripped before a second parse attempt (a real hand-edited file had both; a hard failure
   would take the whole catalog down). A warning names the file, but is emitted **once per changed

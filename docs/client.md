@@ -43,8 +43,11 @@ Covers `src/main.tsx`, `src/ui/chat.tsx`, `src/storage.ts`, `src/local-storage-b
   `tools: undefined` crash), wires `agent.streamFn = createProxyStreamFn()` and
   `agent.getApiKey = createApiKeyResolver(providerKeys)` on EVERY creation (session switches construct
   a new Agent — losing this meant direct/unkeyed calls), subscribes:
-  - `message_end|message_update`: derive title from first user message; lazily mint
-    `currentSessionId = makeId()` (secure-context-safe v4) + URL `?session=`; `saveSessionSoon()`.
+  - `message_end|message_update` / server `state-snapshot`: adopt the hub's sticky session title
+    (derived from the FULL initial transcript and preserved by compaction); only legacy mirrors fall
+    back to the first non-compaction user message. Tail-first windows, ⤒ expansion and the visible-turn
+    gate NEVER re-derive it. Lazily mint `currentSessionId = makeId()` (secure-context-safe v4) + URL
+    `?session=`; `saveSessionSoon()`.
   - `agent_end`: `flushSession()` + sync push + **idle re-sync** — pi-agent-core flips `isStreaming`
     in `finishRun()` AFTER agent_end listeners, so `agent.waitForIdle().then(notify)`.
 - Save pipeline: debounced 1200ms `saveSession()` (refuses deleted ids; requires both a user and an
@@ -184,6 +187,12 @@ reload, and the group header appends `· custom` (origin `models.json`) / `· no
 `new` chip). Boot and picker-open requests can overlap: `fetchAndApplyConfig()` is LATEST-REQUEST-WINS, so
 an older response cannot replace newer discovered models in memory/localStorage. A `hidden (no key)` footer
 lists providers the UI cannot run, with reasons.
+
+Thinking-effort options in the composer and Settings share `lib/thinking-levels.mjs` with the hub. A
+model's `thinkingLevelMap` hides levels mapped to `null`; omitted `off`…`high` levels stay available,
+while `xhigh`/`max` need an explicit provider string. With NO map the web UI keeps its existing six
+choices (`off`…`xhigh`). Model switches and restored sessions clamp an unsupported saved level to the
+nearest supported one, and the hub applies the same rule to direct changes.
 
 ## Data use: the image pipeline (2026-10-25 — model + wiring contract)
 

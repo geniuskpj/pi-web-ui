@@ -24,7 +24,7 @@ import {
     resolvedImagePolicy, resolvedStreamPolicy, describeImagePolicy, describeStreamPolicy,
     imageLevelOptions, thinkingLevelOptions,
 } from "./data-settings.js";
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+import { clampThinkingLevelForModel, supportedThinkingLevels } from "../../lib/thinking-levels.mjs";
 
 export function SettingsDialog({
 	open,
@@ -78,7 +78,8 @@ export function SettingsDialog({
 	const [saved, setSaved] = useState("");
 	// thinking level is read from agent.state at render (no stale local snapshot —
 	// grok p5: toolbar/settings drift) — changes broadcast via pi-agent-state-changed
-	const thinking = String(agent?.state.thinkingLevel ?? "high");
+	const thinkingLevels = supportedThinkingLevels(agent?.state.model);
+	const thinking = clampThinkingLevelForModel(agent?.state.model, agent?.state.thinkingLevel ?? "high");
 	// config providers without a key yet — offer server import (was ProvidersModelsTab)
 	const [importable, setImportable] = useState<string[]>([]);
 
@@ -260,7 +261,7 @@ export function SettingsDialog({
 									flash(`Thinking: ${v}`);
 								}}
 							>
-								{THINKING_LEVELS.map((l) => (
+								{thinkingLevels.map((l) => (
 									<option key={l} value={l}>
 										{l}
 									</option>

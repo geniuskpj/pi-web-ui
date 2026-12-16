@@ -33,6 +33,7 @@ import { getAppStorage } from "../storage.js";
 import { looksLikeAuthError, createApiKeyResolver } from "./proxy-stream.js";
 import { copyText } from "../id.js";
 import { gateIndex, gateSeqOfLastTurns, prevUserSeq, resolveGateSeq } from "../../lib/display-gate.mjs";
+import { clampThinkingLevelForModel, supportedThinkingLevels } from "../../lib/thinking-levels.mjs";
 import { FilePickerDialog, type PickedFile } from "./file-picker.js";
 // whole-session find (user request 2026-10-28): bar + read-only peek of a hit that is
 // outside the live window. Search itself is SERVER-side (lib/session-search.mjs).
@@ -51,7 +52,6 @@ import { inlineTextAttachments, splitFileAttachments, type FileAttachmentSegment
 const ARG_PREVIEW_MAX = 160;
 const OUTPUT_TAIL_MAX = 2000;
 const PARTIAL_STORE_MAX = 4096; // cap UI-only partial strings (bash can stream MBs)
-const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
 const HLJS_MAX_INPUT = 20000; // ReDoS guard: hljs grammars don't throw on pathological input
 
 // one attachment in the composer: `hash` = the bytes live on the server (so the send carries a
@@ -627,7 +627,8 @@ function ModelPill({ model, onPickModel }: { model?: any; onPickModel: () => voi
 
 function EffortPill({ agent }: { agent: Agent }) {
 	const [, setTick] = useState(0);
-	const level = String(agent.state.thinkingLevel || "high");
+	const levels = supportedThinkingLevels(agent.state.model);
+	const level = clampThinkingLevelForModel(agent.state.model, agent.state.thinkingLevel);
 	const setLevel = (v: string) => {
 		agent.state.thinkingLevel = v as any;
 		(agent as any).setThinkingLevel?.(v as any); // server-side agent: propagate to the hub
@@ -651,7 +652,7 @@ function EffortPill({ agent }: { agent: Agent }) {
 				aria-label="Reasoning effort"
 				onChange={(e) => setLevel((e.target as HTMLSelectElement).value)}
 			>
-				{THINKING_LEVELS.map((l) => (
+				{levels.map((l) => (
 					<option key={l} value={l}>{l}</option>
 				))}
 			</select>

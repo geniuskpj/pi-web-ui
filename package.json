@@ -52,6 +52,7 @@
     "test:data": "node tests/data-reduction.test.mjs",
     "bench:data": "node ws-diag/data-reduction.bench.mjs",
     "test:thinking": "node tests/thinking-flush.test.mjs",
+    "test:effort": "node tests/thinking-levels.test.mjs",
     "test:deflate": "node tests/ws-deflate.test.mjs",
     "test:reduce": "node tests/stream-reduce.test.mjs",
     "test:reduce-e2e": "node tests/stream-reduce.e2e.mjs",

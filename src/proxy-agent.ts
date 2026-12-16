@@ -34,6 +34,7 @@ export class ProxyAgent {
 	state: AnyRecord = {
 		messages: [] as any[],
 		isStreaming: false,
+		title: null as string | null,
 		model: undefined as any,
 		thinkingLevel: "high" as string,
 		pendingToolCalls: new Set<string>(),
@@ -265,6 +266,7 @@ export class ProxyAgent {
 				this.state.messages = [...(msg.messages || [])];
 				(this.state as any).sparse = null;
 			}
+			this.state.title = typeof msg.title === "string" ? msg.title : null;
 			this.state.model = msg.model;
 			this.state.thinkingLevel = msg.thinkingLevel || "high";
 			this.state.isStreaming = !!msg.isStreaming;

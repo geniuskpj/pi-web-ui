@@ -125,6 +125,7 @@ const frames = () => { const out = []; return { out, deliver: (m) => out.push(m)
 		!!state?.sparse && state.sparse.messageCount === 30 && msgs.length > 0 && msgs.length < 30 && msgs.length === state.sparse.messageCount - state.sparse.fromSeq,
 		`window=${state?.sparse ? state.sparse.fromSeq + "…" + state.sparse.messageCount : "none"} msgs=${msgs.length}`);
 	check("H5b the tail really is the LAST messages", msgs.length > 0 && String(msgs[msgs.length - 1].content).endsWith("29"));
+	check("H5c the sticky title comes from metadata, not the visible tail", state?.title === "stored session" && !msgs.some((m) => String(m.content).includes("stored session")));
 }
 
 // ── 6) C4: align the window + skip what the client already has (haveTo) ──────

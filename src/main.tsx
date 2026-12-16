@@ -5,7 +5,7 @@ import { Agent, type AgentMessage, type AgentState } from "@earendil-works/pi-ag
 // (root only ships per-api modules now); TextContent still lives in root types
 import { getModel } from "@earendil-works/pi-ai/compat";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
-import type { TextContent } from "@earendil-works/pi-ai";
+import type { TextContent, UserMessage } from "@earendil-works/pi-ai";
 import { customConvertToLlm } from "./llm.js";
 import { makeId } from "./id.js";
 import { SessionListDialog } from "./ui/session-list.js";
@@ -25,6 +25,7 @@ import { fetchPiServerTools } from "./pi-tools.js";
 import { termBus } from "./ui/terminal.js";
 import { DiagPanel } from "./diag-panel.js";
 import { dlog } from "./diag.js";
+import { clampThinkingLevelForModel } from "../lib/thinking-levels.mjs";
 
 // ============================================================================
 // CONSTANTS + GLOBAL STATE
@@ -96,7 +97,7 @@ setTimeout(() => { void SessionsStore.scavengeBodies(sessions); }, 3000);
 // SESSION HELPERS
 // ============================================================================
 const generateTitle = (messages: AgentMessage[]): string => {
-	const firstUserMsg = messages.find((m) => m.role === "user");
+	const firstUserMsg = messages.find((m): m is UserMessage => m.role === "user" && !(m as any).isCompactionSummary);
 	if (!firstUserMsg) return "";
 	let text = "";
 	const content = firstUserMsg.content;
@@ -184,17 +185,25 @@ const createServerAgent = async (sessionId: string, initialModel?: any) => {
 	// leave it attached to the old session, still receiving every event)
 	if (agent && typeof agent.disconnect === "function") agent.disconnect();
 	const serverAgent = new ProxyAgent(sessionId, initialModel);
+	const adoptTitle = () => {
+		if (currentTitle) return;
+		// The hub's title is derived from the FULL initial transcript and survives
+		// compaction. Only legacy mirrors need the client-side initial-user fallback.
+		const persisted = String(serverAgent.state.title || "").trim();
+		if (persisted) currentTitle = persisted;
+		else if (shouldSaveSession(serverAgent.state.messages)) currentTitle = generateTitle(serverAgent.state.messages);
+	};
 	serverAgent.subscribe((event: any) => {
 		// the SERVER persists to the JSONL mirror after every turn; the local save
 		// keeps this device's session list instant and works while offline
 		const messages: AgentMessage[] = serverAgent.state.messages;
 		if (event.type === "state-snapshot") {
-			if (!currentTitle && shouldSaveSession(messages)) currentTitle = generateTitle(messages);
+			adoptTitle();
 			notify();
 			return;
 		}
 		if (event.type === "message_end" || event.type === "message_update") {
-			if (!currentTitle && shouldSaveSession(messages)) currentTitle = generateTitle(messages);
+			adoptTitle();
 			if (!currentSessionId && shouldSaveSession(messages)) {
 				currentSessionId = sessionId;
 				updateUrl(currentSessionId);
@@ -210,7 +219,7 @@ const createServerAgent = async (sessionId: string, initialModel?: any) => {
 	});
 	agent = serverAgent;
 	currentSessionId = sessionId;
-	currentTitle = ""; // re-derived from the attach snapshot
+	currentTitle = ""; // adopted from the attach snapshot's sticky session title
 	updateUrl(sessionId);
 	serverAgent.connect();
 	notify();
@@ -242,7 +251,7 @@ const createAgent = async (initialState?: Partial<AgentState>) => {
 	if (agentUnsubscribe) agentUnsubscribe();
 
 	const bootModel = lastModelFromLocal() || defaultModelFromCache() || getModel("anthropic", "claude-sonnet-4-5-20250929");
-	const bootThinking = (localStorage.getItem("pi.lastThinkingLevel") as AgentState["thinkingLevel"]) || (loadCachedConfig()?.defaults.thinkingLevel as AgentState["thinkingLevel"]) || "high";
+	const bootThinking = clampThinkingLevelForModel(bootModel, (localStorage.getItem("pi.lastThinkingLevel") as AgentState["thinkingLevel"]) || (loadCachedConfig()?.defaults.thinkingLevel as AgentState["thinkingLevel"]) || "high") as AgentState["thinkingLevel"];
 	dlog.debug("[init]", since(), "boot model:", bootModel.id, "thinking:", bootThinking);
 
 	// in-browser Agent (proven working with undici-hardened proxy)
@@ -274,6 +283,7 @@ const createAgent = async (initialState?: Partial<AgentState>) => {
 	// construct a new Agent (grok P2 review: losing this goes direct/unkeyed).
 	agent.streamFn = createProxyStreamFn();
 	agent.getApiKey = createApiKeyResolver(providerKeys);
+	agent.state.thinkingLevel = clampThinkingLevelForModel(agent.state.model, agent.state.thinkingLevel) as AgentState["thinkingLevel"];
 
 	agentUnsubscribe = agent.subscribe((event: any) => {
 		// read agent state AFTER the event is applied (like the real Agent)
@@ -354,7 +364,7 @@ const loadSession = async (sessionId: string): Promise<boolean> => {
 					await fetch(`/api/agent/session/${encodeURIComponent(sessionId)}`, {
 						method: "POST",
 						headers: { "Content-Type": "application/json" },
-						body: JSON.stringify({ sessionId, messages: localData.messages, modelId: localData.model?.id || localData.modelId, thinkingLevel: localData.thinkingLevel }),
+						body: JSON.stringify({ sessionId, messages: localData.messages, title: localData.title, modelId: localData.model?.id || localData.modelId, thinkingLevel: localData.thinkingLevel }),
 					}).catch(() => {});
 					await createServerAgent(sessionId, localData.model || lastModelFromLocal());
 					return true;
@@ -591,10 +601,14 @@ function App() {
 
 	const applyModel = (model: any) => {
 		if (!agent) return;
+		const previousThinking = String(agent.state.thinkingLevel ?? "high");
+		const nextThinking = clampThinkingLevelForModel(model, previousThinking);
 		agent.state.model = model;
+		agent.state.thinkingLevel = nextThinking as AgentState["thinkingLevel"];
 		agent.setModel?.(model.id, model.provider); // server-side agent: propagate id + provider to the hub (ids can collide across providers)
+		if (nextThinking !== previousThinking) (agent as any).setThinkingLevel?.(nextThinking);
 		saveLastModel(model);
-		localStorage.setItem("pi.lastThinkingLevel", String(agent.state.thinkingLevel ?? "high"));
+		localStorage.setItem("pi.lastThinkingLevel", nextThinking);
 		notify();
 	};
 
@@ -816,9 +830,9 @@ async function init() {
 					const def = defaultModelFromCache(fresh);
 					if (def && (agent.state.model as any)?.id !== def.id) {
 						agent.state.model = def;
-						agent.state.thinkingLevel = (fresh.defaults.thinkingLevel as AgentState["thinkingLevel"]) || "high";
+						agent.state.thinkingLevel = clampThinkingLevelForModel(def, fresh.defaults.thinkingLevel || "high") as AgentState["thinkingLevel"];
 						saveLastModel(def);
-						localStorage.setItem("pi.lastThinkingLevel", fresh.defaults.thinkingLevel || "high");
+						localStorage.setItem("pi.lastThinkingLevel", String(agent.state.thinkingLevel));
 						notify();
 						dlog.debug("[init]", since(), "model set from config:", def.id);
 					}

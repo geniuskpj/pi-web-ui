@@ -72,6 +72,7 @@ check("summarizer called once", summarizeCalls.length === 1, String(summarizeCal
 }
 check("pre-compact backup invoked", backups.length === 1 && backups[0] === SESSION);
 check("persist + state frame broadcast", captured.some((c) => c.id === SESSION) && frames.some((f) => f.type === "state"));
+check("compaction preserves the initial session title", hub.getState(SESSION).title === "goal: refactor the parser" && frames.filter((f) => f.type === "state").every((f) => f.title === "goal: refactor the parser"));
 
 // --- 4) iterative folding: second compaction passes the previous summary ------
 {
