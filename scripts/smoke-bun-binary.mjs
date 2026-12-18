@@ -16,6 +16,13 @@ fs.mkdirSync(deploy, { recursive: true });
 const deployedBinary = path.join(deploy, path.basename(binary));
 const nodeBundle = deployedBinary.endsWith(".mjs");
 fs.copyFileSync(binary, deployedBinary);
+if (nodeBundle) {
+	// esbuild keeps static frontend files as assets; they are not embedded by
+	// Node's single-file loader, so deploy them beside server.mjs.
+	const publicDir = path.join(path.dirname(binary), "public");
+	if (!fs.existsSync(publicDir)) throw new Error("public/ is missing beside the Node server bundle");
+	fs.cpSync(publicDir, path.join(deploy, "public"), { recursive: true });
+}
 const photon = path.join(path.dirname(binary), "photon_rs_bg.wasm");
 if (!fs.existsSync(photon)) throw new Error("photon_rs_bg.wasm is missing beside the binary");
 fs.copyFileSync(photon, path.join(deploy, "photon_rs_bg.wasm"));
