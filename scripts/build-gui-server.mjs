@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 import { writeExtensionRuntime } from "./extension-runtime.mjs";
 import { buildOpenAIClient } from "./build-openai-client.mjs";
+import { builtinModules } from "node:module";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
@@ -21,7 +22,7 @@ fs.rmSync(outdir, { recursive: true, force: true });
 fs.mkdirSync(outdir, { recursive: true });
 const openaiBundle = await buildOpenAIClient(ROOT);
 
-await esbuild.build({
+const result = await esbuild.build({
 	entryPoints: [path.join(ROOT, "server.mjs"), path.join(ROOT, "session-worker.mjs")],
 	outdir,
 	entryNames: "[name]",
@@ -38,6 +39,7 @@ await esbuild.build({
 	treeShaking: true,
 	legalComments: "eof",
 	logLevel: "info",
+	metafile: true,
 	banner: {
 		js: [
 			"import { createRequire as __piCreateRequire } from 'node:module';",
@@ -49,6 +51,14 @@ await esbuild.build({
 		].join("\n"),
 	},
 });
+
+const builtins = new Set(builtinModules);
+const NATIVE_WS_ADDONS = new Set(["bufferutil", "utf-8-validate"]); // optional native ws accelerators; JS fallback is bundled
+const externalImports = Object.values(result.metafile?.outputs || {}).flatMap((output) =>
+	Object.entries(output.imports || {}).filter(([, details]) => details.external && !builtins.has(details.path) && !details.path.startsWith("node:") && !NATIVE_WS_ADDONS.has(details.path)),
+).map(([, details]) => details.path);
+if (externalImports.length) throw new Error(`Unbundled npm imports remain external: ${externalImports.join(", ")}`);
+console.log("[gui-server] verified: every non-builtin import is bundled");
 
 fs.cpSync(path.join(ROOT, "public"), path.join(outdir, "public"), { recursive: true });
 fs.copyFileSync(path.join(ROOT, "node_modules", "@silvia-odwyer", "photon-node", "photon_rs_bg.wasm"), path.join(outdir, "photon_rs_bg.wasm"));
