@@ -17,6 +17,12 @@ fs.copyFileSync(binary, deployedBinary);
 const photon = path.join(path.dirname(binary), "photon_rs_bg.wasm");
 if (!fs.existsSync(photon)) throw new Error("photon_rs_bg.wasm is missing beside the binary");
 fs.copyFileSync(photon, path.join(deploy, "photon_rs_bg.wasm"));
+// The smoke environment deliberately starts empty. WORKSPACE_DIR is realpath'd
+// during server boot, so create it (and the isolated config/data roots) first.
+const piDir = path.join(root, "pi");
+const workspaceDir = path.join(root, "workspace");
+const dataDir = path.join(root, "data");
+for (const dir of [piDir, workspaceDir, dataDir]) fs.mkdirSync(dir, { recursive: true });
 
 const port = await new Promise((resolve, reject) => {
 	const listener = net.createServer();
@@ -34,9 +40,9 @@ try {
 		cwd: deploy,
 		env: {
 			...process.env,
-			PI_DIR: path.join(root, "pi"),
-			PI_WS: path.join(root, "workspace"),
-			PI_WEB_DATA_DIR: path.join(root, "data"),
+			PI_DIR: piDir,
+			PI_WS: workspaceDir,
+			PI_WEB_DATA_DIR: dataDir,
 			PI_WEB_PEERS: "off",
 			PI_WEB_TERM_BRIDGE: "pipes",
 			HOST: "127.0.0.1",
@@ -69,7 +75,7 @@ try {
 	const sessions = await fetch(`${origin}/api/sessions`);
 	const sessionBody = await sessions.json();
 	if (!sessions.ok || !Array.isArray(sessionBody?.sessions)) throw new Error(`worker-backed /api/sessions failed (${sessions.status})`);
-	const token = fs.readFileSync(path.join(root, "data", "auth-token.txt"), "utf8").trim();
+	const token = fs.readFileSync(path.join(dataDir, "auth-token.txt"), "utf8").trim();
 	const stopping = await fetch(`${origin}/api/server/shutdown`, { method: "POST", headers: { "x-pi-web-token": token } });
 	if (!stopping.ok) throw new Error(`authenticated shutdown failed (${stopping.status})`);
 	await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error("shutdown timed out")), 20000))]);
