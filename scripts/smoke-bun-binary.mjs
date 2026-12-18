@@ -17,6 +17,11 @@ fs.copyFileSync(binary, deployedBinary);
 const photon = path.join(path.dirname(binary), "photon_rs_bg.wasm");
 if (!fs.existsSync(photon)) throw new Error("photon_rs_bg.wasm is missing beside the binary");
 fs.copyFileSync(photon, path.join(deploy, "photon_rs_bg.wasm"));
+// A clean deployment includes the external-extension resolver tree as well as
+// the executable; otherwise stageRuntimeModules() has nothing to link.
+const runtime = path.join(path.dirname(binary), "runtime");
+if (!fs.existsSync(runtime)) throw new Error("runtime/ is missing beside the binary");
+fs.cpSync(runtime, path.join(deploy, "runtime"), { recursive: true, dereference: true });
 // The smoke environment deliberately starts empty. Leave PI_WS absent: the server
 // must create a workspace supplied through .env instead of failing realpathSync.
 const piDir = path.join(root, "pi");
@@ -69,6 +74,7 @@ for (const key of ["HOST", "PORT", "PI_WEB_HOST", "PI_WEB_PORT", "PI_DIR", "PI_W
 // Windows covers the explicit path variable too; Linux covers discovery only.
 if (process.platform === "win32") childEnv.PI_WEB_ENV_FILE = path.join(deploy, ".env");
 let child;
+let exited;
 let output = "";
 try {
 	child = spawn(deployedBinary, [], {
@@ -76,7 +82,7 @@ try {
 		env: childEnv,
 		stdio: ["ignore", "pipe", "pipe"],
 	});
-	const exited = new Promise((resolve) => child.once("exit", resolve));
+	exited = new Promise((resolve) => child.once("exit", resolve));
 	const capture = (chunk) => { output = (output + chunk.toString()).slice(-16000); };
 	child.stdout.on("data", capture);
 	child.stderr.on("data", capture);
@@ -116,9 +122,18 @@ try {
 		if (child && child.exitCode === null) {
 			if (process.platform === "win32") execFileSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore" });
 			else child.kill("SIGKILL");
+			// Wait for file handles (worker + staged runtime junctions) to close.
+			await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);
 		}
 	} catch { /* best effort */ }
 	process.exitCode = 1;
 } finally {
-	fs.rmSync(root, { recursive: true, force: true });
+	// Windows can briefly retain a worker/junction handle. Cleanup is best effort
+	// and must never hide the actual smoke result behind a secondary EPERM.
+	let cleanupError;
+	for (let i = 0; i < 5; i++) {
+		try { fs.rmSync(root, { recursive: true, force: true }); cleanupError = null; break; }
+		catch (err) { cleanupError = err; await new Promise((r) => setTimeout(r, 250)); }
+	}
+	if (cleanupError) console.warn(`[bun-smoke] cleanup warning: ${cleanupError?.message || cleanupError}`);
 }
