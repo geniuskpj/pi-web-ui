@@ -74,10 +74,12 @@ the GUI's application-data `runtime/`. The GUI points `PI_WEB_RUNTIME_MODULES` a
 
 Configuration: copy `.env.example` to `.env` beside the desktop executable, or place `.env` in the
 per-user application-data directory (the parent of `runtime/`). The per-user file wins and is passed
-through `PI_WEB_ENV_FILE`. UTF-8 (with/without BOM) and UTF-16LE/BE are accepted. GUI host/port are
-managed by the shell so the window can use a free loopback port; `PI_WEB_TERM_BRIDGE` is only a default
-when the file does not set it. Other directory settings use the server's normal `PI_DIR`-based
-defaults unless the file sets them. `PI_WEB_PACKAGED=1` selects the same standalone paths as Bun.
+through `PI_WEB_ENV_FILE`. UTF-8 (with/without BOM) and UTF-16LE/BE are accepted. The GUI chooses a
+free loopback port only when `PORT`/`PI_WEB_PORT` is absent or invalid; a valid configured port is used
+for both the listener and WebView URL. `HOST`/`PI_WEB_HOST` defaults to `127.0.0.1`.
+`PI_WEB_TERM_BRIDGE` is only a default when the file does not set it. Other directory settings use the
+server's normal `PI_DIR`-based defaults unless the file sets them. `PI_WEB_PACKAGED=1` selects the same
+standalone paths as Bun.
 Boot logs name the selected config file. GUI archives include `README.md`, `.env.example`, the minimal
 `runtime/node_modules`, and `docs/`.
 

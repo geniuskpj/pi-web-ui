@@ -174,6 +174,7 @@ jobs:
       - name: "Stage the Bun sidecar + photon for include_bytes!"
         shell: bash
         run: |
+          rm -rf gui/src-tauri/runtime
           mkdir -p gui/src-tauri/runtime
           if [[ '${{ matrix.packer }}' == 'tar' ]]; then
             tar -xzf release/pi-web-ui-bun-${{ matrix.target }}.tar.gz -C gui/src-tauri/runtime
@@ -232,6 +233,7 @@ jobs:
           mkdir -p "$stage"
           cp gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui "$stage/"
           cp -a gui/src-tauri/runtime/. "$stage/"
+          rm -f "$stage/stop.mjs" "$stage/server.mjs" "$stage/session-worker.mjs" "$stage/node" "$stage/node.exe"
           test -d "$stage/runtime/node_modules"
           test ! -e "$stage/runtime/node_modules/openai"
           tar -czf release/${{ matrix.artifact }} -C "$stage" .
@@ -243,6 +245,7 @@ jobs:
           mkdir -p "$stage"
           cp gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui.exe "$stage/"
           cp -a gui/src-tauri/runtime/. "$stage/"
+          rm -f "$stage/stop.mjs" "$stage/server.mjs" "$stage/session-worker.mjs" "$stage/node" "$stage/node.exe"
           test -d "$stage/runtime/node_modules"
           test ! -e "$stage/runtime/node_modules/openai"
           (cd "$stage" && zip -qr "../${{ matrix.artifact }}" .)
@@ -298,14 +301,13 @@ jobs:
         run: |
           mkdir -p release
           tar -czf release/${{ matrix.artifact }} \
-            -C release/gui-server-${{ matrix.bun_target }} . \
-            stop.mjs lib/server-info.mjs package-lock.json
+            -C release/gui-server-${{ matrix.bun_target }} .
 
       - name: "Package the bundled server + minimal extension runtime (zip)"
         if: matrix.packer == 'zip'
         shell: pwsh
         run: |
-          $paths = @('release/gui-server-${{ matrix.bun_target }}/*','stop.mjs','lib/server-info.mjs','package-lock.json')
+          $paths = @('release/gui-server-${{ matrix.bun_target }}/*')
           New-Item -ItemType Directory -Force release | Out-Null
           Compress-Archive -Path $paths -DestinationPath "release/${{ matrix.artifact }}" -Force
 

@@ -34,9 +34,9 @@ fn unused_port() -> io::Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
-fn configured_keys(path: &Path) -> HashSet<String> {
-    let Ok(bytes) = fs::read(path) else { return HashSet::new() };
-    let text = if bytes.starts_with(&[0xff, 0xfe]) {
+fn env_text(path: &Path) -> String {
+    let Ok(bytes) = fs::read(path) else { return String::new() };
+    if bytes.starts_with(&[0xff, 0xfe]) {
         let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&units)
     } else if bytes.starts_with(&[0xfe, 0xff]) {
@@ -45,8 +45,26 @@ fn configured_keys(path: &Path) -> HashSet<String> {
     } else {
         let start = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
         String::from_utf8_lossy(&bytes[start..]).trim_start_matches('\u{feff}').to_string()
-    };
-    text.lines()
+    }
+}
+
+fn configured_value(path: &Path, wanted: &str) -> Option<String> {
+    env_text(path).lines().find_map(|line| {
+        let (raw_key, raw_value) = line.split_once('=')?;
+        let key = raw_key.trim().trim_start_matches('\u{feff}');
+        let key = key.strip_prefix("export ").unwrap_or(key).trim();
+        if key != wanted { return None; }
+        let value = raw_value.trim();
+        if value.len() >= 2 && ((value.starts_with('"') && value.ends_with('"')) || (value.starts_with('\'') && value.ends_with('\''))) {
+            Some(value[1..value.len() - 1].to_string())
+        } else {
+            Some(value.to_string())
+        }
+    })
+}
+
+fn configured_keys(path: &Path) -> HashSet<String> {
+    env_text(path).lines()
         .filter_map(|line| {
             let (raw_key, _) = line.split_once('=')?;
             let key = raw_key.trim().trim_start_matches('\u{feff}');
@@ -91,14 +109,24 @@ fn main() {
                 env_file = install_dir.join(".env");
             }
             let configured = configured_keys(&env_file);
+            let configured_port = configured_value(&env_file, "PORT")
+                .or_else(|| configured_value(&env_file, "PI_WEB_PORT"))
+                .and_then(|value| value.parse::<u16>().ok())
+                .filter(|value| *value > 0);
+            let app_port = configured_port.unwrap_or(port);
+            let app_host = configured_value(&env_file, "HOST")
+                .or_else(|| configured_value(&env_file, "PI_WEB_HOST"))
+                .unwrap_or_else(|| "127.0.0.1".to_string());
             let runtime_modules = install_dir.join("runtime").join("node_modules");
             let mut command = Command::new(&server);
             command
                 .current_dir(&install_dir)
                 .env("PI_WEB_PACKAGED", "1")
                 .env("PI_WEB_ENV_FILE", env_file)
-                .env("HOST", "127.0.0.1")
-                .env("PORT", port.to_string());
+                .env("HOST", app_host.clone());
+            if configured_port.is_none() {
+                command.env("PORT", app_port.to_string());
+            }
             // Do not invent a Tauri-specific session location: the server uses
             // PI_DIR/web-data (or explicit .env paths), like the Bun package.
             if !configured.contains("PI_WEB_TERM_BRIDGE") {
@@ -112,8 +140,8 @@ fn main() {
             let window = app.get_webview_window("main").expect("main window");
             thread::spawn(move || {
                 for _ in 0..150 {
-                    if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                        let url = format!("http://127.0.0.1:{port}/")
+                    if TcpStream::connect((app_host.as_str(), app_port)).is_ok() {
+                        let url = format!("http://{app_host}:{app_port}/")
                             .parse()
                             .expect("loopback URL");
                         if let Err(error) = window.navigate(url) {
