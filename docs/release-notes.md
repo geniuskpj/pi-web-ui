@@ -1,13 +1,14 @@
 # Release notes — pi-web-ui
 
 > How releases work: on every push to `main`/`master`, once all CI matrix jobs (Ubuntu + Windows ×
-> Node 24/25) are green, `.github/workflows/ci.yml` builds `public/` in a two-leg release job and
-> attaches **two** archives to the GitHub Release tagged `build-<run_number>`:
-> `pi-web-ui.tar.gz` (Linux/macOS) and `pi-web-ui-windows.zip` (Windows). Both contain the built
-> bundle, the Node server runtime and production `node_modules`. `softprops/action-gh-release` fills
-> the body with this file (`body_path`) **plus** GitHub's auto-generated "What's Changed" list from
-> merged PRs / pushed commits. Edit this file when a release is cut; the body of the previous
-> release stays in the GitHub Releases tab.
+> Node 24/25) are green, `.github/workflows/ci.yml` attaches **four server packages** to the GitHub
+> Release tagged `build-<run_number>`: `pi-web-ui.tar.gz` (Node on Linux/macOS),
+> `pi-web-ui-windows.zip` (Node on Windows), `pi-web-ui-bun-linux-x64.tar.gz`, and
+> `pi-web-ui-bun-windows-x64.zip`. Main/manual builds also attach Tauri desktop shells for Linux and
+> Windows, for six artifacts total. `softprops/action-gh-release` fills the body with this file
+> (`body_path`) **plus** GitHub's auto-generated "What's Changed" list from merged PRs / pushed
+> commits. Edit this file when a release is cut; the body of the previous release stays in the
+> GitHub Releases tab.
 
 Install:
 
@@ -20,6 +21,22 @@ Expand-Archive pi-web-ui-windows.zip; cd pi-web-ui   # or right-click → Extrac
 cp .env.example .env       # optional — every value has a default; PI_DIR defaults to ~/.pi
 npm start                  # build is already in the archive; no npm install needed
 ```
+
+Bun/desktop users unpack and run directly instead. Keep `photon_rs_bg.wasm` beside the Bun server
+(the archive already has that layout); no Node/Bun/Rust installation is needed. Desktop requirements
+are WebView2 on Windows or WebKitGTK 4.1 on Linux. See [binaries.md](binaries.md).
+
+## Standalone packaging + title/effort fixes
+
+- Added Bun 1.4.4 standalone server builds for Linux and Windows, with the UI and session worker
+  embedded and photon WASM beside the executable. CI smoke-tests clean deployments.
+- Added optional Tauri desktop shells (WebView2/WebKitGTK) built by GitHub Actions; no local Rust
+  installation is required. Each GUI embeds its Bun server and starts it on a loopback port.
+- Chat titles now travel from the sticky server metadata through cold hydration and state frames, so
+  tail-first display and compaction no longer rename a session from whichever turn is visible.
+- Thinking effort selectors honor `thinkingLevelMap` from `models.json`: `null` hides an entry,
+  `xhigh`/`max` are opt-in, and an absent map preserves the web UI's existing six choices. Restores
+  and model changes clamp unsupported levels. Regression suite: `test:effort`.
 
 ## 2026-12-12 — operational hardening + model fixes
 
@@ -56,28 +73,11 @@ npm start                  # build is already in the archive; no npm install nee
   ~2k tokens, not ~120k; `read_file` refuses raw images.
 - Settings → API keys now writes `.pi/auth.json` atomically (token-required), so a key typed in the
   UI immediately enables the provider; a **remove** button drops it again.
-- CI runs on Node 24 + 25; release job publishes **two** archives — `pi-web-ui.tar.gz` (Linux/macOS)
-  and `pi-web-ui-windows.zip` (Windows) — UI + server + production `node_modules` — to a GitHub
-  Release on every green push to `main`.
+- CI runs on Node 24 + 25. The release now publishes four server packages (Node + Bun for Linux/
+  Windows), plus the two optional Tauri desktop shells on main/manual builds.
 - `PI_WEB_TOOLS` (allowlist) is documented in `.env.example`: list the tool names to enable; omit
   one to disable it. Omitting `subagent` removes the whole peer path (including arena.ai peers);
   `PI_WEB_PEERS=off` does the same one switch for all peers.
 - `engines` now requires Node ≥ 24 (24 and 25 are the only tested/supported versions).
 - Retry button now shows on user-stopped runs too (previously hidden for `stopReason: "aborted"`);
   the server has always been able to retry an aborted tail (`_dropFailedTail`), only the UI hid it.
-
-## Recently committed (not yet in a tagged release)
-
-The two most recent features — committed on `main` but ahead of the latest
-`build-*` tag — are:
-
-- **peer wall-clock extension** (`edcf9bf`) — a running peer warns at T-60s, escalates to
-  "reached the deadline, still running" with a 60s response window, and extends +10 minutes only
-  when `subagent({action:"extend"})` or the UI "+10m" button is used. Unanswered peers still time out;
-  tracked via `timeoutExtensions`. Tests: `tests/peer-supervisor.test.mjs`, `tests/subagent.test.mjs`.
-- **collapsed file attachments** (`88bf8d6`) — text files attached to a prompt render as closed
-  `<details>` blocks (chevron + icon + line count); clicking the path opens the file in the
-  workspace file viewer. The wire format sent to the model is unchanged.
-  Tests: `tests/file-attachments.test.mjs`.
-
-Both ship the next time CI builds `main` (see above). Nothing remains uncommitted.

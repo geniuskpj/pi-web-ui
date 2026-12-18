@@ -22,6 +22,11 @@ public/assets/*
 # (self-contained / no-CDN philosophy). Regenerate after a version bump:
 #   node vendor-wterm.mjs
 
+# --- standalone server / GUI build output -------------------------------------
+release/
+gui/src-tauri/target/
+gui/src-tauri/runtime/
+
 # --- runtime data (NEVER commit) ----------------------------------------------
 # data/ holds private chat transcripts (sessions/*.jsonl), the auto-generated
 # API token (auth-token.txt), the downloaded msys2 script.exe pty bridge

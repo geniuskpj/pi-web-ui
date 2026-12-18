@@ -78,9 +78,15 @@ import { imageMimeOf, imageSize, readImageForModel } from "./lib/image-read.mjs"
 // `.env` file in the repo root (see .env.example). Existing process env ALWAYS wins; values set
 // here ARE visible to later child processes spawned via spawn() (they inherit process.env), which
 // is intended — it is the same as exporting them.
+// A Bun standalone uses its virtual embedded root for public/ and the real
+// executable directory for operator-editable files. Node keeps the repo layout.
+const IS_BUN_STANDALONE = typeof Bun !== "undefined" && Bun.isStandaloneExecutable === true;
+const __dirname = IS_BUN_STANDALONE ? import.meta.dir : path.dirname(fileURLToPath(import.meta.url));
+const EXEC_DIR = IS_BUN_STANDALONE ? path.dirname(process.execPath) : __dirname;
+
 (function loadDotEnv() {
 	try {
-		const dir = path.dirname(fileURLToPath(import.meta.url));
+		const dir = EXEC_DIR;
 		const raw = fs.readFileSync(path.join(dir, ".env"), "utf8");
 		for (const line of raw.split(/\r?\n/)) {
 			const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
@@ -91,12 +97,13 @@ import { imageMimeOf, imageSize, readImageForModel } from "./lib/image-read.mjs"
 		}
 	} catch { /* no .env — defaults apply */ }
 })();
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, "public");
 // PI_DIR defaults to ~/.pi (pi's own convention) so the app runs on any machine without
 // setting env vars; set PI_DIR (or .env) to override. Same for PI_WS → parent of PI_DIR.
 const PI_DIR = path.resolve(process.env.PI_DIR || path.join(os.homedir(), ".pi"));
-const DATA_DIR = path.resolve(process.env.PI_WEB_DATA_DIR || path.join(__dirname, "data"));
+// Embedded files are read-only. Standalone data therefore lives under the user's
+// pi config dir by default, never in the executable's virtual filesystem.
+const DATA_DIR = path.resolve(process.env.PI_WEB_DATA_DIR || (IS_BUN_STANDALONE ? path.join(PI_DIR, "web-data") : path.join(__dirname, "data")));
 const PORT = Number(process.env.PORT || process.env.PI_WEB_PORT || 8787);
 const HOST = process.env.HOST || process.env.PI_WEB_HOST || "0.0.0.0";
 const TOKEN = process.env.PI_WEB_TOKEN || "";
@@ -3283,7 +3290,8 @@ const httpServer = serve({ fetch: app.fetch, port: PORT, hostname: HOST }, (info
 	].filter(Boolean).join(" ");
 	const stopCommand = `npm run stop${stopArgs ? ` -- ${stopArgs}` : ""}`;
 	const forceCommand = `npm run stop -- --force${stopArgs ? ` ${stopArgs}` : ""}`;
-	console.log(`[pi-web] stop:      ${stopCommand}   (force: ${forceCommand})`);
+	if (IS_BUN_STANDALONE) console.log("[pi-web] stop:      Ctrl+C / SIGTERM (or authenticated POST /api/server/shutdown)");
+	else console.log(`[pi-web] stop:      ${stopCommand}   (force: ${forceCommand})`);
 	console.log(`[pi-web] log:       ${path.join(LOG_DIR, `server-${dayStamp()}.log`)}`);
 	const nets = Object.values(os.networkInterfaces()).flat();
 	const lan = nets.filter((n) => n && n.family === "IPv4" && !n.internal).map((n) => n.address);

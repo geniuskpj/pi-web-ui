@@ -1,0 +1,88 @@
+#!/usr/bin/env node
+// CI smoke test: run a Bun artifact from a clean directory, prove the embedded UI
+// and worker-backed session store answer, then use the authenticated shutdown API.
+import { spawn, execFileSync } from "node:child_process";
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+const binary = process.argv[2] ? path.resolve(process.argv[2]) : null;
+if (!binary || !fs.existsSync(binary)) throw new Error("Usage: node scripts/smoke-bun-binary.mjs <pi-web-ui[.exe]>");
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-bun-smoke-"));
+const deploy = path.join(root, "deploy");
+fs.mkdirSync(deploy, { recursive: true });
+const deployedBinary = path.join(deploy, path.basename(binary));
+fs.copyFileSync(binary, deployedBinary);
+const photon = path.join(path.dirname(binary), "photon_rs_bg.wasm");
+if (!fs.existsSync(photon)) throw new Error("photon_rs_bg.wasm is missing beside the binary");
+fs.copyFileSync(photon, path.join(deploy, "photon_rs_bg.wasm"));
+
+const port = await new Promise((resolve, reject) => {
+	const listener = net.createServer();
+	listener.once("error", reject);
+	listener.listen(0, "127.0.0.1", () => {
+		const value = listener.address().port;
+		listener.close(() => resolve(value));
+	});
+});
+const origin = `http://127.0.0.1:${port}`;
+let child;
+let output = "";
+try {
+	child = spawn(deployedBinary, [], {
+		cwd: deploy,
+		env: {
+			...process.env,
+			PI_DIR: path.join(root, "pi"),
+			PI_WS: path.join(root, "workspace"),
+			PI_WEB_DATA_DIR: path.join(root, "data"),
+			PI_WEB_PEERS: "off",
+			PI_WEB_TERM_BRIDGE: "pipes",
+			HOST: "127.0.0.1",
+			PORT: String(port),
+		},
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	const exited = new Promise((resolve) => child.once("exit", resolve));
+	const capture = (chunk) => { output = (output + chunk.toString()).slice(-16000); };
+	child.stdout.on("data", capture);
+	child.stderr.on("data", capture);
+	let healthy = false;
+	for (let i = 0; i < 120 && !healthy; i++) {
+		if (child.exitCode !== null) throw new Error(`binary exited early (${child.exitCode})`);
+		try {
+			const r = await fetch(`${origin}/api/health`, { signal: AbortSignal.timeout(1000) });
+			healthy = r.ok && (await r.json())?.ok === true;
+		} catch { /* listener not ready */ }
+		if (!healthy) await new Promise((r) => setTimeout(r, 250));
+	}
+	if (!healthy) throw new Error("server did not become healthy in 30s");
+	const htmlResponse = await fetch(`${origin}/`);
+	const html = await htmlResponse.text();
+	if (!htmlResponse.ok || !html.includes("/assets/app-")) throw new Error(`embedded index invalid (${htmlResponse.status})`);
+	const asset = html.match(/(?:src|href)="(\/assets\/app-[^"]+\.js)"/)?.[1];
+	if (!asset) throw new Error("index did not name a hashed application bundle");
+	const js = await fetch(`${origin}${asset}`);
+	const jsBytes = await js.arrayBuffer();
+	if (!js.ok || jsBytes.byteLength < 1000) throw new Error(`embedded application bundle invalid (${js.status}, ${jsBytes.byteLength} bytes)`);
+	const sessions = await fetch(`${origin}/api/sessions`);
+	const sessionBody = await sessions.json();
+	if (!sessions.ok || !Array.isArray(sessionBody?.sessions)) throw new Error(`worker-backed /api/sessions failed (${sessions.status})`);
+	const token = fs.readFileSync(path.join(root, "data", "auth-token.txt"), "utf8").trim();
+	const stopping = await fetch(`${origin}/api/server/shutdown`, { method: "POST", headers: { "x-pi-web-token": token } });
+	if (!stopping.ok) throw new Error(`authenticated shutdown failed (${stopping.status})`);
+	await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error("shutdown timed out")), 20000))]);
+	console.log(`[bun-smoke] OK: clean deploy, health, embedded UI + bundle, session worker, graceful shutdown (${path.basename(binary)})`);
+} catch (err) {
+	console.error(`[bun-smoke] FAIL: ${err?.message || err}\n${output}`);
+	try {
+		if (child && child.exitCode === null) {
+			if (process.platform === "win32") execFileSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore" });
+			else child.kill("SIGKILL");
+		}
+	} catch { /* best effort */ }
+	process.exitCode = 1;
+} finally {
+	fs.rmSync(root, { recursive: true, force: true });
+}

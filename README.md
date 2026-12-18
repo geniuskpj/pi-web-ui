@@ -142,10 +142,13 @@ Boot output prints the actual PID, exact stop commands and the daily log path
 
 ## Releases
 
-Every push to `main`/`master` that passes CI publishes two artifacts (UI + server + production
-`node_modules`) to a GitHub Release tagged `build-<run>`: `pi-web-ui.tar.gz` (Linux/macOS) and
-`pi-web-ui-windows.zip` (Windows). See [docs/release-notes.md](docs/release-notes.md) for what's in
-each release and how the notes are generated. Unpack, optional `.env`, `npm start`.
+Every push to `main`/`master` that passes CI publishes four server artifacts to a GitHub Release
+tagged `build-<run>`: the Node packages `pi-web-ui.tar.gz` (Linux/macOS) and
+`pi-web-ui-windows.zip`, plus standalone Bun packages `pi-web-ui-bun-linux-x64.tar.gz` and
+`pi-web-ui-bun-windows-x64.zip`. Main/manual builds also publish Tauri WebView shells for Linux and
+Windows, for six artifacts total. See [docs/binaries.md](docs/binaries.md) for runtime requirements
+and [docs/release-notes.md](docs/release-notes.md) for release contents. Node package: unpack,
+optional `.env`, `npm start`. Bun/desktop package: unpack and run—no Node, Bun, or Rust required.
 
 ## Configuration
 
@@ -171,6 +174,7 @@ Full table: [`docs/architecture.md`](docs/architecture.md) §Environment.
 | [`docs/server.md`](docs/server.md) | endpoints, tools, exec bridge, provider catalog, WS hubs |
 | [`docs/client.md`](docs/client.md) | boot, rendering, find, storage, sync, data use |
 | [`docs/terminal.md`](docs/terminal.md) | the shell dock end to end |
+| [`docs/binaries.md`](docs/binaries.md) | Bun standalone servers, Tauri desktop shells, CI artifacts |
 
 Also: `docs/features.md` (versions, retry, compact, bundling), `docs/lessons.md`
 (contracts and incident lessons), `bugs.md` (open items).

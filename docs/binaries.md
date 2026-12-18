@@ -1,0 +1,67 @@
+# Standalone binaries and desktop WebView
+
+## Release artifacts
+
+Every green push to `main`/`master` publishes four server packages. Main-branch and manual CI builds
+also produce two desktop shells. All six files are attached to the same `build-<run>` release when
+their jobs succeed.
+
+| Artifact | Runtime | Contents |
+|---|---|---|
+| `pi-web-ui.tar.gz` | Node on Linux/macOS | built UI, server, production `node_modules` |
+| `pi-web-ui-windows.zip` | Node on Windows | built UI, server, production `node_modules` |
+| `pi-web-ui-bun-linux-x64.tar.gz` | Bun, Linux x64 | standalone server + session worker + embedded UI, `photon_rs_bg.wasm`, docs |
+| `pi-web-ui-bun-windows-x64.zip` | Bun, Windows x64 | standalone server + session worker + embedded UI, `photon_rs_bg.wasm`, docs |
+| `pi-web-ui-gui-linux-x64.tar.gz` | Tauri/WebKitGTK | desktop WebView with the Bun server and photon WASM embedded |
+| `pi-web-ui-gui-windows-x64.zip` | Tauri/WebView2 | desktop WebView with the Bun server and photon WASM embedded |
+
+The GUI job is deliberately skipped on pull requests. The two Bun server jobs run on PRs too and
+smoke-test a clean deployment before publishing anything.
+
+## Bun server
+
+Bun 1.4.4 is the pinned compiler in CI. Locally, install it on `PATH`, then run:
+
+```bash
+npm ci
+npm run build
+npm run build:bun -- --target windows-x64  # or linux-x64
+```
+
+Output goes to `release/bun-<target>/`. Unpack a release archive and run `pi-web-ui[.exe]` directly;
+Node, Bun, Rust and `node_modules` are not required on the target machine. Keep
+`photon_rs_bg.wasm` beside the executable (the archive already has that layout).
+
+- `public/` and both JS entrypoints (`server.mjs`, `session-worker.mjs`) are embedded.
+- Runtime data defaults to `~/.pi/web-data` instead of the read-only embedded filesystem. Override it
+  with `PI_WEB_DATA_DIR` as usual.
+- An optional `.env` is read from beside the executable. `PI_DIR`, `PI_WS`, `PORT`, `HOST`, and all
+  other existing settings keep their normal meanings.
+- Stop with Ctrl+C/SIGTERM or the authenticated `POST /api/server/shutdown` endpoint. `npm run stop`
+  is only for the Node package.
+- CI's `scripts/smoke-bun-binary.mjs` copies the artifact to a clean temporary directory and checks
+  health, the embedded HTML/JS, the worker-backed session store, and graceful shutdown.
+
+## Desktop WebView
+
+The Tauri shell has no frontend framework or second application to maintain. It starts the same Bun
+server on a random loopback port and navigates one native WebView to it. The server binary and photon
+WASM are compiled into the desktop executable with Rust `include_bytes!`, then extracted to the
+per-user application-data directory on launch. Closing the window terminates the sidecar.
+
+User requirements:
+
+- **Windows:** WebView2 (already present on normal Windows 10/11 installations).
+- **Linux:** WebKitGTK 4.1 and its GTK runtime libraries. The raw Linux binary is not an AppImage;
+  install your distribution's WebKitGTK package if it is not already present.
+
+No local Rust installation is needed to produce the GUI: `.github/workflows/ci.yml` installs stable
+Rust and the platform prerequisites, downloads the matching Bun artifact, and runs
+`cargo build --release` on Ubuntu and Windows. GUI sources live in `gui/src-tauri/`; the tiny loading
+page is `gui/ui/index.html`.
+
+## Why photon is beside, not inside, the Bun server
+
+`@silvia-odwyer/photon-node` reads `photon_rs_bg.wasm` from disk. This mirrors upstream
+pi-coding-agent's own binary layout and keeps JPEG/PNG/WebP/GIF resizing functional. The GUI embeds
+that file too and places it beside its extracted server automatically.

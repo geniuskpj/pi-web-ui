@@ -184,13 +184,13 @@ pi's file and is not read here); `.pi/auth.json` etc. stay
 
 ## Environment (all optional)
 
-Precedence: exported shell env > `.env` next to `server.mjs` > built-in defaults. The app runs with **no** env vars set. `.env.example` lists every knob.
+Precedence: exported shell env > `.env` next to `server.mjs` (or the Bun executable) > built-in defaults. The app runs with **no** env vars set. `.env.example` lists every knob.
 
 | Env | Default | Purpose |
 |---|---|---|
 | `PI_DIR` | `~/.pi` | pi config dir (`auth.json`, `models-store.json`, `models.json`, `extensions/`). All `PI_*`/`PORT`/… vars may also come from a `.env` file next to `server.mjs` (see `.env.example`) |
 | `PI_WS` | parent of `PI_DIR` | workspace root — bash cwd + fs containment root |
-| `PI_WEB_DATA_DIR` | `<repo>/data` | sessions mirror, `auth-token.txt`, logs, media, pty bridge, ext-loader stage |
+| `PI_WEB_DATA_DIR` | `<repo>/data` (`~/.pi/web-data` in Bun standalone) | sessions mirror, `auth-token.txt`, logs, media, pty bridge, ext-loader stage — always outside the embedded read-only filesystem |
 | `PORT` / `PI_WEB_PORT` | `8787` | HTTP port |
 | `HOST` / `PI_WEB_HOST` | `0.0.0.0` | listen address |
 | `PI_WEB_TOKEN` | auto-generated | blanket gate for every `/api/*` + `/ws/*` call from non-loopback peers; generated on first boot, persisted to `data/auth-token.txt` |

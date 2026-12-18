@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>pi web</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #111318; color: #d7dce5; }
+    body { min-height: 100vh; margin: 0; display: grid; place-items: center; }
+    main { text-align: center; }
+    .mark { width: 42px; height: 42px; margin: 0 auto 18px; border: 3px solid #394152; border-top-color: #8ab4ff; border-radius: 50%; animation: spin 900ms linear infinite; }
+    p { color: #929bad; font-size: 14px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <main><div class="mark" aria-hidden="true"></div><strong>Starting pi web…</strong><p>The local agent server is starting.</p></main>
+</body>
+</html>

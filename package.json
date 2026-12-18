@@ -9,6 +9,7 @@
   "description": "Web UI for pi based on official @earendil-works/pi-web-ui dist (Preact shell, nvidia-only provider build)",
   "scripts": {
     "build": "node build.mjs",
+    "build:bun": "node scripts/build-bun-binary.mjs",
     "watch": "node build.mjs --watch",
     "start": "node server.mjs",
     "stop": "node stop.mjs",
