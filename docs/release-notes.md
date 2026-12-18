@@ -34,8 +34,9 @@ are WebView2 on Windows or WebKitGTK 4.1 on Linux. See [binaries.md](binaries.md
   installation is required. Each GUI embeds its Bun server and starts it on a loopback port. Ubuntu
   cross-builds the Windows PE64 GUI binary with cargo-xwin; CI verifies its machine type/subsystem.
   GUI sessions now use the normal `PI_DIR/web-data` location instead of a Tauri-specific path.
-- Bun/GUI archives carry production `runtime/node_modules` for external `.pi/extensions`; the loader
-  links them into the stage, and smoke verifies an extension importing pi-ai + pi-coding-agent.
+- Bun/GUI archives carry a FILTERED `runtime/node_modules` for external `.pi/extensions`: pi-ai,
+  pi-agent-core, and their transitive dependencies only, not the whole app tree. The loader links
+  them into the stage, and smoke verifies both the reduced package set and an importing extension.
   PID metadata accepts the known standalone executables without weakening forced-kill checks.
 - The public-HTTPS SSRF probe accepts upstream 403 responses (GitHub bot/rate limiting) as proof of
   connectivity instead of failing CI; private/loopback bypass assertions remain strict.

@@ -21,6 +21,12 @@ fs.copyFileSync(photon, path.join(deploy, "photon_rs_bg.wasm"));
 // the executable; otherwise stageRuntimeModules() has nothing to link.
 const runtime = path.join(path.dirname(binary), "runtime");
 if (!fs.existsSync(runtime)) throw new Error("runtime/ is missing beside the binary");
+for (const name of ["@earendil-works/pi-ai", "@earendil-works/pi-agent-core", "typebox"]) {
+	if (!fs.existsSync(path.join(runtime, "node_modules", ...name.split("/")))) throw new Error(`extension runtime is missing ${name}`);
+}
+for (const name of ["hono", "preact", "marked", "highlight.js", "esbuild", "typescript"]) {
+	if (fs.existsSync(path.join(runtime, "node_modules", name))) throw new Error(`runtime contains server/UI-only package ${name}; pack the extension closure instead`);
+}
 fs.cpSync(runtime, path.join(deploy, "runtime"), { recursive: true, dereference: true });
 // The smoke environment deliberately starts empty. Leave PI_WS absent: the server
 // must create a workspace supplied through .env instead of failing realpathSync.

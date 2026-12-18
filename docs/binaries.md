@@ -34,9 +34,11 @@ Node, Bun, Rust and `node_modules` are not required on the target machine. Keep
 `photon_rs_bg.wasm` beside the executable (the archive already has that layout).
 
 - `public/` and both JS entrypoints (`server.mjs`, `session-worker.mjs`) are embedded.
-- `runtime/node_modules` carries production dependencies for external `.pi/extensions`: the loader
-  links them into `ext-loader/node_modules`, so imports such as `@earendil-works/pi-ai` work without
-  a source checkout. `PI_WEB_RUNTIME_MODULES` can point at another resolver tree.
+- `runtime/node_modules` is a FILTERED dependency closure: `@earendil-works/pi-ai`,
+  `@earendil-works/pi-agent-core`, and their transitive runtime dependencies only—not the whole app
+  tree (no Hono, Preact, esbuild, etc.). The loader links them into `ext-loader/node_modules`, so
+  imports such as `@earendil-works/pi-ai` work without a source checkout. `PI_WEB_RUNTIME_MODULES`
+  can point at another resolver tree.
 - Runtime data defaults to `~/.pi/web-data` instead of the read-only embedded filesystem. Override it
   with `PI_WEB_DATA_DIR` as usual.
 - An optional `.env` is read from beside the executable or the launch directory. Set
