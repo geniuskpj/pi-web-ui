@@ -10,6 +10,8 @@
   "scripts": {
     "build": "node build.mjs",
     "build:bun": "node scripts/build-bun-binary.mjs",
+    "build:gui-server": "node scripts/build-gui-server.mjs",
+    "download:gui-node": "node scripts/download-node-binary.mjs",
     "watch": "node build.mjs --watch",
     "start": "node server.mjs",
     "stop": "node stop.mjs",

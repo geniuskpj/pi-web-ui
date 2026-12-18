@@ -130,8 +130,6 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
-      # Extensions resolve their imports from this production-only runtime tree.
-      - run: npm prune --omit=dev
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.4"
@@ -158,7 +156,7 @@ jobs:
   # x86_64-pc-windows-msvc path (LLVM/LLD supplies the resource compiler/linker).
   gui-binaries:
     if: github.event_name != 'pull_request'
-    needs: bun-binaries
+    needs: build-and-test
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -168,23 +166,20 @@ jobs:
           - { target: windows-x64, rust_target: x86_64-pc-windows-msvc, artifact: pi-web-ui-gui-windows-x64.zip, packer: zip, exe: ".exe" }
     steps:
       - uses: actions/checkout@v4
-      - name: "Download the matching Bun server"
-        uses: actions/download-artifact@v4
+      - uses: actions/setup-node@v4
         with:
-          name: pi-web-ui-bun-${{ matrix.target }}
-          path: release
-      - name: "Stage Linux sidecar + photon for include_bytes!"
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: "Bundle the Node server + worker (no Bun sidecar)"
+        run: npm run build:gui-server -- --target ${{ matrix.target }}
+      - name: "Download the pinned Node sidecar"
+        run: npm run download:gui-node -- --target ${{ matrix.target }}
+      - name: "Smoke-test the bundled Node server + external extension"
         if: matrix.packer == 'tar'
         shell: bash
-        run: |
-          mkdir -p gui/src-tauri/runtime
-          tar -xzf release/pi-web-ui-bun-${{ matrix.target }}.tar.gz -C gui/src-tauri/runtime
-      - name: "Stage Windows sidecar + photon for include_bytes!"
-        if: matrix.packer == 'zip'
-        shell: bash
-        run: |
-          mkdir -p gui/src-tauri/runtime
-          unzip -q release/pi-web-ui-bun-${{ matrix.target }}.zip -d gui/src-tauri/runtime
+        run: node scripts/smoke-bun-binary.mjs release/gui-server-${{ matrix.target }}/server.mjs
       - uses: dtolnay/rust-toolchain@stable
       - name: "Install the Rust target and native/cross build prerequisites"
         shell: bash
@@ -232,10 +227,9 @@ jobs:
           stage=release/gui-${{ matrix.target }}
           mkdir -p "$stage"
           cp gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui "$stage/"
-          cp README.md .env.example "$stage/"
-          cp -r docs "$stage/"
-          test -d gui/src-tauri/runtime/runtime/node_modules
-          cp -r gui/src-tauri/runtime/runtime "$stage/"
+          cp -a release/gui-server-${{ matrix.target }}/. "$stage/"
+          test -d "$stage/runtime/node_modules"
+          test ! -e "$stage/runtime/node_modules/openai"
           tar -czf release/${{ matrix.artifact }} -C "$stage" .
       - name: "Package the Windows desktop binary + docs"
         if: matrix.packer == 'zip'
@@ -244,10 +238,9 @@ jobs:
           stage=release/gui-${{ matrix.target }}
           mkdir -p "$stage"
           cp gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui.exe "$stage/"
-          cp README.md .env.example "$stage/"
-          cp -r docs "$stage/"
-          test -d gui/src-tauri/runtime/runtime/node_modules
-          cp -r gui/src-tauri/runtime/runtime "$stage/"
+          cp -a release/gui-server-${{ matrix.target }}/. "$stage/"
+          test -d "$stage/runtime/node_modules"
+          test ! -e "$stage/runtime/node_modules/openai"
           (cd "$stage" && zip -qr "../${{ matrix.artifact }}" .)
       - uses: actions/upload-artifact@v4
         with:

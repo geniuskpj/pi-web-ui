@@ -10,10 +10,10 @@ their jobs succeed.
 |---|---|---|
 | `pi-web-ui.tar.gz` | Node on Linux/macOS | built UI, server, production `node_modules` |
 | `pi-web-ui-windows.zip` | Node on Windows | built UI, server, production `node_modules` |
-| `pi-web-ui-bun-linux-x64.tar.gz` | Bun, Linux x64 | standalone server + session worker + embedded UI, photon WASM, extension runtime, docs |
-| `pi-web-ui-bun-windows-x64.zip` | Bun, Windows x64 | standalone server + session worker + embedded UI, photon WASM, extension runtime, docs |
-| `pi-web-ui-gui-linux-x64.tar.gz` | Tauri/WebKitGTK | desktop WebView with the Bun server and photon WASM embedded, extension runtime, README + docs |
-| `pi-web-ui-gui-windows-x64.zip` | Tauri/WebView2 | desktop WebView with the Bun server and photon WASM embedded, extension runtime, README + docs |
+| `pi-web-ui-bun-linux-x64.tar.gz` | Bun, Linux x64 | standalone server + session worker + embedded UI, photon WASM, Type-only extension shim, docs |
+| `pi-web-ui-bun-windows-x64.zip` | Bun, Windows x64 | standalone server + session worker + embedded UI, photon WASM, Type-only extension shim, docs |
+| `pi-web-ui-gui-linux-x64.tar.gz` | Tauri/WebKitGTK + Node | desktop WebView, bundled Node server/worker, photon WASM, Type-only extension shim, docs |
+| `pi-web-ui-gui-windows-x64.zip` | Tauri/WebView2 + Node | desktop WebView, bundled Node server/worker, photon WASM, Type-only extension shim, docs |
 
 The GUI job is deliberately skipped on pull requests. The two Bun server jobs run on PRs too and
 smoke-test a clean deployment before publishing anything.
@@ -25,7 +25,6 @@ Bun 1.4.4 is the pinned compiler in CI. Locally, install it on `PATH`, then run:
 ```bash
 npm ci
 npm run build
-npm prune --omit=dev  # runtime/node_modules is production-only, as in CI
 npm run build:bun -- --target windows-x64  # or linux-x64
 ```
 
@@ -34,11 +33,11 @@ Node, Bun, Rust and `node_modules` are not required on the target machine. Keep
 `photon_rs_bg.wasm` beside the executable (the archive already has that layout).
 
 - `public/` and both JS entrypoints (`server.mjs`, `session-worker.mjs`) are embedded.
-- `runtime/node_modules` is a FILTERED dependency closure: `@earendil-works/pi-ai`,
-  `@earendil-works/pi-agent-core`, and their transitive runtime dependencies only—not the whole app
-  tree (no Hono, Preact, esbuild, etc.). The loader links them into `ext-loader/node_modules`, so
-  imports such as `@earendil-works/pi-ai` work without a source checkout. `PI_WEB_RUNTIME_MODULES`
-  can point at another resolver tree.
+- `runtime/node_modules` is deliberately tiny: `typebox` plus a fake `@earendil-works/pi-ai`
+  compatibility package whose only export is `Type`. Current extensions need schema builders, not the
+  OpenAI client or full pi-ai/agent-core packages. The real provider code remains inside the server
+  bundle. The loader links this shim into `ext-loader/node_modules`; `PI_WEB_RUNTIME_MODULES` can
+  point at a fuller resolver tree if an extension needs more APIs.
 - Runtime data defaults to `~/.pi/web-data` instead of the read-only embedded filesystem. Override it
   with `PI_WEB_DATA_DIR` as usual.
 - An optional `.env` is read from beside the executable or the launch directory. Set
@@ -52,10 +51,12 @@ Node, Bun, Rust and `node_modules` are not required on the target machine. Keep
 
 ## Desktop WebView
 
-The Tauri shell has no frontend framework or second application to maintain. It starts the same Bun
-server on a random loopback port and navigates one native WebView to it. The server binary and photon
-WASM are compiled into the desktop executable with Rust `include_bytes!`, then extracted to the
-per-user application-data directory on launch. Closing the window terminates the sidecar.
+The Tauri shell has no frontend framework or second application to maintain. It starts a **Node**
+sidecar (not Bun) on a random loopback port and navigates one native WebView to it. `server.mjs` and
+`session-worker.mjs` are bundled with esbuild, so provider code such as the OpenAI SDK stays inside
+that bundle instead of being duplicated in `runtime/node_modules`. The Node executable is embedded
+with Rust `include_bytes!` and extracted to the per-user application-data directory on launch. Closing
+the window terminates the sidecar.
 
 User requirements:
 
@@ -73,8 +74,13 @@ per-user application-data directory (the parent of `runtime/`). The per-user fil
 through `PI_WEB_ENV_FILE`. UTF-8 (with/without BOM) and UTF-16LE/BE are accepted. GUI host/port are
 managed by the shell so the window can use a free loopback port; `PI_WEB_TERM_BRIDGE` is only a default
 when the file does not set it. Other directory settings use the server's normal `PI_DIR`-based
-defaults unless the file sets them. Boot logs name the selected config file. GUI archives include
-`README.md`, `.env.example`, `runtime/node_modules`, and `docs/`.
+defaults unless the file sets them. `PI_WEB_PACKAGED=1` selects the same standalone paths as Bun.
+Boot logs name the selected config file. GUI archives include `README.md`, `.env.example`, the minimal
+`runtime/node_modules`, and `docs/`.
+
+The Node server/worker bundles are produced with `npm run build:gui-server -- --target <target>`;
+`npm run download:gui-node -- --target <target>` fetches the pinned sidecar. CI also runs the same
+standalone smoke against `server.mjs`, covering `.env`, the worker, and an external extension.
 
 No local Rust installation is needed to produce the GUI: `.github/workflows/ci.yml` uses ONE Ubuntu
 builder for both targets. Linux builds natively with `cargo build --target x86_64-unknown-linux-gnu`;

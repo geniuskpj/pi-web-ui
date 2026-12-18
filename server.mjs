@@ -81,6 +81,8 @@ import { imageMimeOf, imageSize, readImageForModel } from "./lib/image-read.mjs"
 // A Bun standalone uses its virtual embedded root for public/ and the real
 // executable directory for operator-editable files. Node keeps the repo layout.
 const IS_BUN_STANDALONE = typeof Bun !== "undefined" && Bun.isStandaloneExecutable === true;
+// The GUI uses a Node executable + bundled server, not Bun's executable format.
+const IS_PACKAGED_STANDALONE = IS_BUN_STANDALONE || process.env.PI_WEB_PACKAGED === "1";
 const __dirname = IS_BUN_STANDALONE ? import.meta.dir : path.dirname(fileURLToPath(import.meta.url));
 const EXEC_DIR = IS_BUN_STANDALONE ? path.dirname(process.execPath) : __dirname;
 
@@ -125,7 +127,7 @@ const PUBLIC = path.join(__dirname, "public");
 const PI_DIR = path.resolve(process.env.PI_DIR || path.join(os.homedir(), ".pi"));
 // Embedded files are read-only. Standalone data therefore lives under the user's
 // pi config dir by default, never in the executable's virtual filesystem.
-const DATA_DIR = path.resolve(process.env.PI_WEB_DATA_DIR || (IS_BUN_STANDALONE ? path.join(PI_DIR, "web-data") : path.join(__dirname, "data")));
+const DATA_DIR = path.resolve(process.env.PI_WEB_DATA_DIR || (IS_PACKAGED_STANDALONE ? path.join(PI_DIR, "web-data") : path.join(__dirname, "data")));
 const PORT = Number(process.env.PORT || process.env.PI_WEB_PORT || 8787);
 const HOST = process.env.HOST || process.env.PI_WEB_HOST || "0.0.0.0";
 const TOKEN = process.env.PI_WEB_TOKEN || "";
@@ -1448,10 +1450,10 @@ const builtinTools = [
 	}] : []),
 ];
 
-// Link production packages shipped beside a Bun executable into the extension
-// stage. ESM resolution then works for user extensions without a source checkout.
+// Link the minimal packaged resolver tree into the extension stage. ESM resolution
+// then works for user extensions without a source checkout.
 function stageRuntimeModules() {
-	if (!IS_BUN_STANDALONE || !fs.existsSync(RUNTIME_MODULES)) return;
+	if (!IS_PACKAGED_STANDALONE || !fs.existsSync(RUNTIME_MODULES)) return;
 	const stageModules = path.join(EXT_STAGE, "node_modules");
 	const link = (source, destination) => {
 		try { fs.lstatSync(destination); return; } catch { /* new package */ }

@@ -14,15 +14,14 @@ use std::{
 use tauri::{Manager, RunEvent};
 
 #[cfg(target_os = "windows")]
-const SERVER_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/pi-web-ui.exe"));
+const NODE_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/node.exe"));
 #[cfg(not(target_os = "windows"))]
-const SERVER_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/pi-web-ui"));
-const PHOTON_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/photon_rs_bg.wasm"));
+const NODE_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/node"));
 
 #[cfg(target_os = "windows")]
-const SERVER_NAME: &str = "pi-web-ui.exe";
+const NODE_NAME: &str = "node.exe";
 #[cfg(not(target_os = "windows"))]
-const SERVER_NAME: &str = "pi-web-ui";
+const NODE_NAME: &str = "node";
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if fs::read(path).map(|old| old.as_slice() == bytes).unwrap_or(false) {
@@ -69,32 +68,36 @@ fn main() {
             let app_data = app.path().app_data_dir()?;
             let runtime = app_data.join("runtime");
             fs::create_dir_all(&runtime)?;
-            let server = runtime.join(SERVER_NAME);
-            write_if_changed(&server, SERVER_BYTES)?;
-            write_if_changed(&runtime.join("photon_rs_bg.wasm"), PHOTON_BYTES)?;
+            let node = runtime.join(NODE_NAME);
+            write_if_changed(&node, NODE_BYTES)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let mut permissions = fs::metadata(&server)?.permissions();
+                let mut permissions = fs::metadata(&node)?.permissions();
                 permissions.set_mode(0o755);
-                fs::set_permissions(&server, permissions)?;
+                fs::set_permissions(&node, permissions)?;
             }
 
             let port = unused_port()?;
             let data = app.path().app_data_dir()?;
-            let install_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()));
+            let install_dir = std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cannot locate the desktop executable"))?;
             // Per-user config wins; otherwise accept an optional .env beside the
             // desktop executable. The sidecar resolves this through PI_WEB_ENV_FILE.
             let mut env_file = data.join(".env");
             if !env_file.exists() {
-                if let Some(dir) = &install_dir {
-                    env_file = dir.join(".env");
-                }
+                env_file = install_dir.join(".env");
             }
             let configured = configured_keys(&env_file);
-            let mut command = Command::new(&server);
+            let server_script = install_dir.join("server.mjs");
+            let runtime_modules = install_dir.join("runtime").join("node_modules");
+            let mut command = Command::new(&node);
             command
-                .current_dir(&runtime)
+                .arg(server_script)
+                .current_dir(&install_dir)
+                .env("PI_WEB_PACKAGED", "1")
                 .env("PI_WEB_ENV_FILE", env_file)
                 .env("HOST", "127.0.0.1")
                 .env("PORT", port.to_string());
@@ -103,8 +106,8 @@ fn main() {
             if !configured.contains("PI_WEB_TERM_BRIDGE") {
                 command.env("PI_WEB_TERM_BRIDGE", "pipes");
             }
-            if let Some(modules) = install_dir.map(|dir| dir.join("runtime").join("node_modules")).filter(|p| p.is_dir()) {
-                command.env("PI_WEB_RUNTIME_MODULES", modules);
+            if runtime_modules.is_dir() {
+                command.env("PI_WEB_RUNTIME_MODULES", runtime_modules);
             }
             *child.lock().expect("sidecar mutex") = Some(command.spawn()?);
 

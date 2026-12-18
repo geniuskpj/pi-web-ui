@@ -13,6 +13,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-web-bun-smoke-"));
 const deploy = path.join(root, "deploy");
 fs.mkdirSync(deploy, { recursive: true });
 const deployedBinary = path.join(deploy, path.basename(binary));
+const nodeBundle = deployedBinary.endsWith(".mjs");
 fs.copyFileSync(binary, deployedBinary);
 const photon = path.join(path.dirname(binary), "photon_rs_bg.wasm");
 if (!fs.existsSync(photon)) throw new Error("photon_rs_bg.wasm is missing beside the binary");
@@ -21,10 +22,10 @@ fs.copyFileSync(photon, path.join(deploy, "photon_rs_bg.wasm"));
 // the executable; otherwise stageRuntimeModules() has nothing to link.
 const runtime = path.join(path.dirname(binary), "runtime");
 if (!fs.existsSync(runtime)) throw new Error("runtime/ is missing beside the binary");
-for (const name of ["@earendil-works/pi-ai", "@earendil-works/pi-agent-core", "typebox"]) {
+for (const name of ["@earendil-works/pi-ai", "typebox"]) {
 	if (!fs.existsSync(path.join(runtime, "node_modules", ...name.split("/")))) throw new Error(`extension runtime is missing ${name}`);
 }
-for (const name of ["hono", "preact", "marked", "highlight.js", "esbuild", "typescript"]) {
+for (const name of ["openai", "@earendil-works/pi-agent-core", "hono", "preact", "marked", "highlight.js", "esbuild", "typescript"]) {
 	if (fs.existsSync(path.join(runtime, "node_modules", name))) throw new Error(`runtime contains server/UI-only package ${name}; pack the extension closure instead`);
 }
 fs.cpSync(runtime, path.join(deploy, "runtime"), { recursive: true, dereference: true });
@@ -79,15 +80,19 @@ const childEnv = { ...process.env };
 for (const key of ["HOST", "PORT", "PI_WEB_HOST", "PI_WEB_PORT", "PI_DIR", "PI_WS", "PI_WEB_DATA_DIR", "PI_WEB_PEERS", "PI_WEB_TERM_BRIDGE", "PI_WEB_TOKEN", "PI_WEB_ENV_FILE"]) delete childEnv[key];
 // Windows covers the explicit path variable too; Linux covers discovery only.
 if (process.platform === "win32") childEnv.PI_WEB_ENV_FILE = path.join(deploy, ".env");
+// A Node bundle uses the same packaged defaults as a Bun executable.
+if (nodeBundle) childEnv.PI_WEB_PACKAGED = "1";
 let child;
 let exited;
 let output = "";
 try {
-	child = spawn(deployedBinary, [], {
-		cwd: deploy,
-		env: childEnv,
-		stdio: ["ignore", "pipe", "pipe"],
-	});
+	child = nodeBundle
+		? spawn(process.execPath, [deployedBinary], { cwd: deploy, env: childEnv, stdio: ["ignore", "pipe", "pipe"] })
+		: spawn(deployedBinary, [], {
+			cwd: deploy,
+			env: childEnv,
+			stdio: ["ignore", "pipe", "pipe"],
+		});
 	exited = new Promise((resolve) => child.once("exit", resolve));
 	const capture = (chunk) => { output = (output + chunk.toString()).slice(-16000); };
 	child.stdout.on("data", capture);
