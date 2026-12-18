@@ -62,7 +62,9 @@ console.log("[gui-server] verified: every non-builtin import is bundled");
 
 fs.cpSync(path.join(ROOT, "public"), path.join(outdir, "public"), { recursive: true });
 fs.copyFileSync(path.join(ROOT, "node_modules", "@silvia-odwyer", "photon-node", "photon_rs_bg.wasm"), path.join(outdir, "photon_rs_bg.wasm"));
-for (const name of ["package.json", ".env.example", "README.md"]) fs.copyFileSync(path.join(ROOT, name), path.join(outdir, name));
+for (const name of ["package.json", "package-lock.json", ".env.example", "README.md", "stop.mjs"]) fs.copyFileSync(path.join(ROOT, name), path.join(outdir, name));
+fs.mkdirSync(path.join(outdir, "lib"), { recursive: true });
+fs.copyFileSync(path.join(ROOT, "lib", "server-info.mjs"), path.join(outdir, "lib", "server-info.mjs"));
 fs.cpSync(path.join(ROOT, "docs"), path.join(outdir, "docs"), { recursive: true });
 await writeExtensionRuntime(ROOT, outdir);
 for (const name of ["server.mjs", "session-worker.mjs"]) {

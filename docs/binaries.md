@@ -8,8 +8,8 @@ their jobs succeed.
 
 | Artifact | Runtime | Contents |
 |---|---|---|
-| `pi-web-ui.tar.gz` | Node on Linux/macOS | built UI, server, production `node_modules` |
-| `pi-web-ui-windows.zip` | Node on Windows | built UI, server, production `node_modules` |
+| `pi-web-ui.tar.gz` | Node on Linux/macOS | bundled server/worker, UI, Type-only extension shim, docs; no full `node_modules` |
+| `pi-web-ui-windows.zip` | Node on Windows | bundled server/worker, UI, Type-only extension shim, docs; no full `node_modules` |
 | `pi-web-ui-bun-linux-x64.tar.gz` | Bun, Linux x64 | standalone server + session worker + embedded UI, photon WASM, Type-only extension shim, docs |
 | `pi-web-ui-bun-windows-x64.zip` | Bun, Windows x64 | standalone server + session worker + embedded UI, photon WASM, Type-only extension shim, docs |
 | `pi-web-ui-gui-linux-x64.tar.gz` | Tauri/WebKitGTK + Bun | desktop WebView, bundled Bun server/worker, photon WASM, Type-only extension shim, docs |

@@ -1453,7 +1453,7 @@ const builtinTools = [
 // Link the minimal packaged resolver tree into the extension stage. ESM resolution
 // then works for user extensions without a source checkout.
 function stageRuntimeModules() {
-	if (!IS_PACKAGED_STANDALONE || !fs.existsSync(RUNTIME_MODULES)) return;
+	if (!fs.existsSync(RUNTIME_MODULES)) return;
 	const stageModules = path.join(EXT_STAGE, "node_modules");
 	const link = (source, destination) => {
 		try { fs.lstatSync(destination); return; } catch { /* new package */ }

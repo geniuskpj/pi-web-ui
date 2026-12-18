@@ -5,7 +5,8 @@
 > Release tagged `build-<run_number>`: `pi-web-ui.tar.gz` (Node on Linux/macOS),
 > `pi-web-ui-windows.zip` (Node on Windows), `pi-web-ui-bun-linux-x64.tar.gz`, and
 > `pi-web-ui-bun-windows-x64.zip`. Main/manual builds also attach Tauri desktop shells for Linux and
-> Windows, for six artifacts total. `softprops/action-gh-release` fills the body with this file
+> Windows, for six artifacts total. Node and Bun packages both bundle their server dependencies;
+> production `node_modules` is not shipped. `softprops/action-gh-release` fills the body with this file
 > (`body_path`) **plus** GitHub's auto-generated "What's Changed" list from merged PRs / pushed
 > commits. Edit this file when a release is cut; the body of the previous release stays in the
 > GitHub Releases tab.
