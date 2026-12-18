@@ -31,10 +31,11 @@ are WebView2 on Windows or WebKitGTK 4.1 on Linux. See [binaries.md](binaries.md
 - Added Bun 1.4.4 standalone server builds for Linux and Windows, with the UI and session worker
   embedded and photon WASM beside the executable. CI smoke-tests clean deployments.
 - Added optional Tauri desktop shells (WebView2/WebKitGTK) built by GitHub Actions; no local Rust
-  installation is required. The GUI now embeds a **Node** runtime, not Bun: server and worker are
-  bundled with esbuild, so OpenAI code is not duplicated on disk. Ubuntu cross-builds the Windows
-  PE64 GUI binary with cargo-xwin; CI verifies its machine type/subsystem. GUI sessions use the normal
-  `PI_DIR/web-data` location instead of a Tauri-specific path.
+  installation is required. The GUI embeds the **Bun** runtime (smaller memory footprint than Node):
+  server and worker are bundled with Bun, while OpenAI is bundled with esbuild, so provider code is not
+  duplicated on disk. Ubuntu cross-builds the Windows PE64 GUI binary with cargo-xwin; CI verifies its
+  machine type/subsystem and runs the actual artifact through the OpenAI-compatible smoke turn. GUI
+  sessions use the normal `PI_DIR/web-data` location instead of a Tauri-specific path.
 - Bun/GUI archives use a self-contained fake `pi-ai` for external `.pi/extensions`: `Type` is bundled
   by esbuild, so even `typebox` is absent from `runtime/node_modules`. CI also generates the OpenAI
   client with esbuild (no vendored file) and minifies/tree-shakes all bundled packages. Smoke verifies

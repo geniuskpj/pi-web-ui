@@ -156,7 +156,7 @@ jobs:
   # x86_64-pc-windows-msvc path (LLVM/LLD supplies the resource compiler/linker).
   gui-binaries:
     if: github.event_name != 'pull_request'
-    needs: build-and-test
+    needs: bun-binaries
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -166,20 +166,24 @@ jobs:
           - { target: windows-x64, rust_target: x86_64-pc-windows-msvc, artifact: pi-web-ui-gui-windows-x64.zip, packer: zip, exe: ".exe" }
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: "Download the matching Bun server"
+        uses: actions/download-artifact@v4
         with:
-          node-version: "24"
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      - name: "Bundle the Node server + worker (no Bun sidecar)"
-        run: npm run build:gui-server -- --target ${{ matrix.target }}
-      - name: "Download the pinned Node sidecar"
-        run: npm run download:gui-node -- --target ${{ matrix.target }}
-      - name: "Smoke-test the bundled Node server + external extension"
+          name: pi-web-ui-bun-${{ matrix.target }}
+          path: release
+      - name: "Stage the Bun sidecar + photon for include_bytes!"
+        shell: bash
+        run: |
+          mkdir -p gui/src-tauri/runtime
+          if [[ '${{ matrix.packer }}' == 'tar' ]]; then
+            tar -xzf release/pi-web-ui-bun-${{ matrix.target }}.tar.gz -C gui/src-tauri/runtime
+          else
+            unzip -q release/pi-web-ui-bun-${{ matrix.target }}.zip -d gui/src-tauri/runtime
+          fi
+      - name: "Smoke-test the actual Bun sidecar + external extension + mock provider"
         if: matrix.packer == 'tar'
         shell: bash
-        run: node scripts/smoke-bun-binary.mjs release/gui-server-${{ matrix.target }}/server.mjs
+        run: node scripts/smoke-bun-binary.mjs release/bun-${{ matrix.target }}/pi-web-ui
       - uses: dtolnay/rust-toolchain@stable
       - name: "Install the Rust target and native/cross build prerequisites"
         shell: bash
@@ -227,7 +231,7 @@ jobs:
           stage=release/gui-${{ matrix.target }}
           mkdir -p "$stage"
           cp gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui "$stage/"
-          cp -a release/gui-server-${{ matrix.target }}/. "$stage/"
+          cp -a gui/src-tauri/runtime/. "$stage/"
           test -d "$stage/runtime/node_modules"
           test ! -e "$stage/runtime/node_modules/openai"
           tar -czf release/${{ matrix.artifact }} -C "$stage" .
@@ -238,7 +242,7 @@ jobs:
           stage=release/gui-${{ matrix.target }}
           mkdir -p "$stage"
           cp gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui.exe "$stage/"
-          cp -a release/gui-server-${{ matrix.target }}/. "$stage/"
+          cp -a gui/src-tauri/runtime/. "$stage/"
           test -d "$stage/runtime/node_modules"
           test ! -e "$stage/runtime/node_modules/openai"
           (cd "$stage" && zip -qr "../${{ matrix.artifact }}" .)

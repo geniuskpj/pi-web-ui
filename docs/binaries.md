@@ -12,8 +12,8 @@ their jobs succeed.
 | `pi-web-ui-windows.zip` | Node on Windows | built UI, server, production `node_modules` |
 | `pi-web-ui-bun-linux-x64.tar.gz` | Bun, Linux x64 | standalone server + session worker + embedded UI, photon WASM, Type-only extension shim, docs |
 | `pi-web-ui-bun-windows-x64.zip` | Bun, Windows x64 | standalone server + session worker + embedded UI, photon WASM, Type-only extension shim, docs |
-| `pi-web-ui-gui-linux-x64.tar.gz` | Tauri/WebKitGTK + Node | desktop WebView, bundled Node server/worker, photon WASM, Type-only extension shim, docs |
-| `pi-web-ui-gui-windows-x64.zip` | Tauri/WebView2 + Node | desktop WebView, bundled Node server/worker, photon WASM, Type-only extension shim, docs |
+| `pi-web-ui-gui-linux-x64.tar.gz` | Tauri/WebKitGTK + Bun | desktop WebView, bundled Bun server/worker, photon WASM, Type-only extension shim, docs |
+| `pi-web-ui-gui-windows-x64.zip` | Tauri/WebView2 + Bun | desktop WebView, bundled Bun server/worker, photon WASM, Type-only extension shim, docs |
 
 The GUI job is deliberately skipped on pull requests. The two Bun server jobs run on PRs too and
 smoke-test a clean deployment before publishing anything.
@@ -52,14 +52,14 @@ Node, Bun, Rust and `node_modules` are not required on the target machine. Keep
 
 ## Desktop WebView
 
-The Tauri shell has no frontend framework or second application to maintain. It starts a **Node**
-sidecar (not Bun) on a random loopback port and navigates one native WebView to it. `server.mjs` and
-`session-worker.mjs` are bundled with esbuild, so provider code such as the OpenAI SDK stays inside
-that bundle instead of being duplicated in `runtime/node_modules`. CI also generates the OpenAI client
-with esbuild (no vendored `openai.mjs`) and minifies/tree-shakes ALL imported JS dependencies (pi-ai,
-Hono, undici, ws, etc.), not only the OpenAI alias. Only non-JS assets and the self-contained extension
-shim remain external. The Node executable is embedded with Rust `include_bytes!` and extracted to the
-per-user application-data directory on launch. Closing the window terminates the sidecar.
+The Tauri shell has no frontend framework or second application to maintain. It starts the **Bun**
+sidecar on a random loopback port and navigates one native WebView to it. CI compiles the server and
+worker with Bun (minify + tree-shaking), and also generates the OpenAI client with esbuild (no vendored
+`openai.mjs`). All imported JS dependencies (pi-ai, Hono, undici, ws, etc.) are bundled—there is no
+second full provider runtime. Only non-JS assets and the self-contained extension shim remain external.
+The Bun executable is embedded with Rust `include_bytes!` and extracted to the per-user application-data
+directory on launch. Closing the window terminates the sidecar. Bun also keeps a smaller memory footprint
+than the Node sidecar.
 
 User requirements:
 
@@ -81,9 +81,9 @@ defaults unless the file sets them. `PI_WEB_PACKAGED=1` selects the same standal
 Boot logs name the selected config file. GUI archives include `README.md`, `.env.example`, the minimal
 `runtime/node_modules`, and `docs/`.
 
-The Node server/worker bundles are produced with `npm run build:gui-server -- --target <target>`;
-`npm run download:gui-node -- --target <target>` fetches the pinned sidecar. CI also runs the same
-standalone smoke against `server.mjs`, covering `.env`, the worker, and an external extension.
+The GUI uses the same Bun artifact as `npm run build:bun -- --target <target>`; there is no separate
+Node sidecar build. CI runs the actual compiled artifact through the standalone smoke, covering `.env`,
+the worker, an external extension, and a real mock OpenAI-compatible assistant turn.
 
 No local Rust installation is needed to produce the GUI: `.github/workflows/ci.yml` uses ONE Ubuntu
 builder for both targets. Linux builds natively with `cargo build --target x86_64-unknown-linux-gnu`;

@@ -14,14 +14,14 @@ use std::{
 use tauri::{Manager, RunEvent};
 
 #[cfg(target_os = "windows")]
-const NODE_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/node.exe"));
+const SERVER_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/pi-web-ui.exe"));
 #[cfg(not(target_os = "windows"))]
-const NODE_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/node"));
+const SERVER_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/pi-web-ui"));
 
 #[cfg(target_os = "windows")]
-const NODE_NAME: &str = "node.exe";
+const SERVER_NAME: &str = "pi-web-ui.exe";
 #[cfg(not(target_os = "windows"))]
-const NODE_NAME: &str = "node";
+const SERVER_NAME: &str = "pi-web-ui";
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if fs::read(path).map(|old| old.as_slice() == bytes).unwrap_or(false) {
@@ -68,14 +68,14 @@ fn main() {
             let app_data = app.path().app_data_dir()?;
             let runtime = app_data.join("runtime");
             fs::create_dir_all(&runtime)?;
-            let node = runtime.join(NODE_NAME);
-            write_if_changed(&node, NODE_BYTES)?;
+            let server = runtime.join(SERVER_NAME);
+            write_if_changed(&server, SERVER_BYTES)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let mut permissions = fs::metadata(&node)?.permissions();
+                let mut permissions = fs::metadata(&server)?.permissions();
                 permissions.set_mode(0o755);
-                fs::set_permissions(&node, permissions)?;
+                fs::set_permissions(&server, permissions)?;
             }
 
             let port = unused_port()?;
@@ -91,11 +91,9 @@ fn main() {
                 env_file = install_dir.join(".env");
             }
             let configured = configured_keys(&env_file);
-            let server_script = install_dir.join("server.mjs");
             let runtime_modules = install_dir.join("runtime").join("node_modules");
-            let mut command = Command::new(&node);
+            let mut command = Command::new(&server);
             command
-                .arg(server_script)
                 .current_dir(&install_dir)
                 .env("PI_WEB_PACKAGED", "1")
                 .env("PI_WEB_ENV_FILE", env_file)
