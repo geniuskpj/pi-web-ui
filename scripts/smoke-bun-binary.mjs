@@ -22,6 +22,9 @@ if (nodeBundle) {
 	const publicDir = path.join(path.dirname(binary), "public");
 	if (!fs.existsSync(publicDir)) throw new Error("public/ is missing beside the Node server bundle");
 	fs.cpSync(publicDir, path.join(deploy, "public"), { recursive: true });
+	const worker = path.join(path.dirname(binary), "session-worker.mjs");
+	if (!fs.existsSync(worker)) throw new Error("session-worker.mjs is missing beside the Node server bundle");
+	fs.copyFileSync(worker, path.join(deploy, "session-worker.mjs"));
 }
 const photon = path.join(path.dirname(binary), "photon_rs_bg.wasm");
 if (!fs.existsSync(photon)) throw new Error("photon_rs_bg.wasm is missing beside the binary");
