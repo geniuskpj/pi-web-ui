@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::{
+    collections::HashSet,
     fs,
     io,
     net::{TcpListener, TcpStream},
@@ -34,6 +35,32 @@ fn unused_port() -> io::Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
+fn configured_keys(path: &Path) -> HashSet<String> {
+    let Ok(bytes) = fs::read(path) else { return HashSet::new() };
+    let text = if bytes.starts_with(&[0xff, 0xfe]) {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else if bytes.starts_with(&[0xfe, 0xff]) {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        let start = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
+        String::from_utf8_lossy(&bytes[start..]).trim_start_matches('\u{feff}').to_string()
+    };
+    text.lines()
+        .filter_map(|line| {
+            let (raw_key, _) = line.split_once('=')?;
+            let key = raw_key.trim().trim_start_matches('\u{feff}');
+            let key = key.strip_prefix("export ").unwrap_or(key).trim();
+            if key.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+                Some(key.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn main() {
     let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
     let child_on_run = Arc::clone(&child);
@@ -65,16 +92,27 @@ fn main() {
                     env_file = install_dir.join(".env");
                 }
             }
+            let configured = configured_keys(&env_file);
             let mut command = Command::new(&server);
             command
                 .current_dir(&runtime)
                 .env("PI_WEB_ENV_FILE", env_file)
                 .env("HOST", "127.0.0.1")
-                .env("PORT", port.to_string())
-                .env("PI_DIR", data.join("pi"))
-                .env("PI_WS", data.join("workspace"))
-                .env("PI_WEB_DATA_DIR", data.join("data"))
-                .env("PI_WEB_TERM_BRIDGE", "pipes");
+                .env("PORT", port.to_string());
+            // GUI values are defaults, not overrides: an explicitly configured
+            // directory/backend must survive the sidecar launch.
+            if !configured.contains("PI_DIR") {
+                command.env("PI_DIR", data.join("pi"));
+            }
+            if !configured.contains("PI_WS") {
+                command.env("PI_WS", data.join("workspace"));
+            }
+            if !configured.contains("PI_WEB_DATA_DIR") {
+                command.env("PI_WEB_DATA_DIR", data.join("data"));
+            }
+            if !configured.contains("PI_WEB_TERM_BRIDGE") {
+                command.env("PI_WEB_TERM_BRIDGE", "pipes");
+            }
             *child.lock().expect("sidecar mutex") = Some(command.spawn()?);
 
             let window = app.get_webview_window("main").expect("main window");

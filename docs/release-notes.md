@@ -33,9 +33,12 @@ are WebView2 on Windows or WebKitGTK 4.1 on Linux. See [binaries.md](binaries.md
 - Added optional Tauri desktop shells (WebView2/WebKitGTK) built by GitHub Actions; no local Rust
   installation is required. Each GUI embeds its Bun server and starts it on a loopback port. Ubuntu
   cross-builds the Windows PE64 GUI binary with cargo-xwin; CI verifies its machine type/subsystem.
-- Standalone `.env` loading now covers the executable and launch directories plus `PI_WEB_ENV_FILE`.
-  The native Windows/Linux smoke tests read the listener, workspace, data root and token from `.env`.
-  GUI archives include the README, `.env.example`, and docs.
+- Standalone `.env` loading now covers the executable and launch directories plus `PI_WEB_ENV_FILE`,
+  UTF-8 BOM and UTF-16LE/BE files (including Windows Notepad output), and optional `export` lines.
+  The native Windows/Linux smoke tests read the listener, workspace, data root and token from a
+  UTF-16LE file; Windows also exercises the explicit path variable. A configured workspace is created
+  when absent instead of crashing `realpathSync`. The GUI no longer overwrites configured
+  directories/backends with its defaults. GUI archives include the README, `.env.example`, and docs.
 - Chat titles now travel from the sticky server metadata through cold hydration and state frames, so
   tail-first display and compaction no longer rename a session from whichever turn is visible.
 - Thinking effort selectors honor `thinkingLevelMap` from `models.json`: `null` hides an entry,

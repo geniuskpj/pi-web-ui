@@ -59,9 +59,11 @@ User requirements:
 
 Configuration: copy `.env.example` to `.env` beside the desktop executable, or place `.env` in the
 per-user application-data directory (the parent of `runtime/`, `pi/`, `workspace/`, and `data/`).
-The per-user file wins and is passed through `PI_WEB_ENV_FILE`. GUI host/port are managed by the shell
-so the window can use a free loopback port. GUI archives include `README.md`, `.env.example`, and
-`docs/`.
+The per-user file wins and is passed through `PI_WEB_ENV_FILE`. UTF-8 (with/without BOM) and
+UTF-16LE/BE are accepted. GUI host/port are managed by the shell so the window can use a free loopback
+port; `PI_DIR`, `PI_WS`, `PI_WEB_DATA_DIR`, and `PI_WEB_TERM_BRIDGE` are only defaults when the file
+does not set them. Boot logs name the selected config file. GUI archives include `README.md`,
+`.env.example`, and `docs/`.
 
 No local Rust installation is needed to produce the GUI: `.github/workflows/ci.yml` uses ONE Ubuntu
 builder for both targets. Linux builds natively with `cargo build --target x86_64-unknown-linux-gnu`;

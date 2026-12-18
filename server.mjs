@@ -84,23 +84,35 @@ const IS_BUN_STANDALONE = typeof Bun !== "undefined" && Bun.isStandaloneExecutab
 const __dirname = IS_BUN_STANDALONE ? import.meta.dir : path.dirname(fileURLToPath(import.meta.url));
 const EXEC_DIR = IS_BUN_STANDALONE ? path.dirname(process.execPath) : __dirname;
 
+let DOTENV_FILE = null;
+function decodeDotEnv(bytes) {
+	// Windows Notepad commonly writes UTF-16LE (FF FE) or UTF-8 with a BOM.
+	// Accept all three, including UTF-16BE, instead of silently losing settings.
+	if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) return bytes.subarray(2).toString("utf16le");
+	if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+		const swapped = Buffer.from(bytes.subarray(2)); swapped.swap16(); return swapped.toString("utf16le");
+	}
+	if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return bytes.subarray(3).toString("utf8");
+	return bytes.toString("utf8").replace(/^\uFEFF/, "");
+}
 (function loadDotEnv() {
 	// PI_WEB_ENV_FILE is an explicit escape hatch (the GUI uses it too). Otherwise
 	// a standalone looks beside the executable AND in its launch directory, so a
 	// packaged Windows app never depends on the build machine's source path.
+	const explicit = String(process.env.PI_WEB_ENV_FILE || "").trim().replace(/^(["'])(.*)\1$/, "$2");
 	const candidates = [
-		process.env.PI_WEB_ENV_FILE,
+		explicit,
 		...(IS_BUN_STANDALONE
 			? [path.join(EXEC_DIR, ".env"), path.join(process.cwd(), ".env"), path.join(__dirname, ".env")]
 			: [path.join(__dirname, ".env"), path.join(process.cwd(), ".env")]),
 	].filter(Boolean).map((file) => path.resolve(file));
 	let raw;
 	for (const file of new Set(candidates)) {
-		try { raw = fs.readFileSync(file, "utf8"); break; } catch { /* try the next location */ }
+		try { raw = decodeDotEnv(fs.readFileSync(file)); DOTENV_FILE = file; break; } catch { /* try the next location */ }
 	}
 	if (raw === undefined) return; // no .env — defaults apply
 	for (const line of raw.split(/\r?\n/)) {
-		const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
+		const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
 		if (!m || m[1].startsWith("#")) continue;
 		let v = m[2];
 		if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
@@ -1491,6 +1503,9 @@ function normalizeToolResult(r) {
 /** Upload cap for one client-encoded image (the browser already resized it, so this is generous). */
 const MAX_IMAGE_UPLOAD = 12 * 1024 * 1024;
 const IMAGE_MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp" };
+// A configured PI_WS may be a new directory (notably from a packaged .env).
+// Create it before realpath instead of failing during server boot.
+fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
 const WORKSPACE_REAL = fs.realpathSync(WORKSPACE_DIR);
 // the system prompt files are browsable in the file viewer (user request:
 // "we can see it by file viewer") — ONLY these, nothing else under .pi
@@ -3281,6 +3296,7 @@ const httpServer = serve({ fetch: app.fetch, port: PORT, hostname: HOST }, (info
 	logBootMarker(info.port);
 	console.log(`[pi-web] serving ${PUBLIC}`);
 	console.log(`[pi-web] pi dir: ${PI_DIR}`);
+	if (DOTENV_FILE) console.log(`[pi-web] config file: ${DOTENV_FILE}`);
 	console.log(`[pi-web] sessions mirror: ${path.join(DATA_DIR, "sessions")} (worker thread)`);
 	try {
 		serverInfoFile = serverInfoPath(DATA_DIR, info.port);

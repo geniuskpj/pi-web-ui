@@ -17,12 +17,12 @@ fs.copyFileSync(binary, deployedBinary);
 const photon = path.join(path.dirname(binary), "photon_rs_bg.wasm");
 if (!fs.existsSync(photon)) throw new Error("photon_rs_bg.wasm is missing beside the binary");
 fs.copyFileSync(photon, path.join(deploy, "photon_rs_bg.wasm"));
-// The smoke environment deliberately starts empty. WORKSPACE_DIR is realpath'd
-// during server boot, so create it (and the isolated config/data roots) first.
+// The smoke environment deliberately starts empty. Leave PI_WS absent: the server
+// must create a workspace supplied through .env instead of failing realpathSync.
 const piDir = path.join(root, "pi");
 const workspaceDir = path.join(root, "workspace");
 const dataDir = path.join(root, "data");
-for (const dir of [piDir, workspaceDir, dataDir]) fs.mkdirSync(dir, { recursive: true });
+for (const dir of [piDir, dataDir]) fs.mkdirSync(dir, { recursive: true });
 
 const port = await new Promise((resolve, reject) => {
 	const listener = net.createServer();
@@ -36,7 +36,7 @@ const origin = `http://127.0.0.1:${port}`;
 const smokeToken = "ci-smoke-token";
 // Prove .env discovery on BOTH platforms: the listener, filesystem roots and
 // auth token come from this file, never from exported PI_* environment values.
-fs.writeFileSync(path.join(deploy, ".env"), [
+const dotEnvText = [
 	"HOST=127.0.0.1",
 	`PORT=${port}`,
 	`PI_DIR=${piDir}`,
@@ -46,9 +46,13 @@ fs.writeFileSync(path.join(deploy, ".env"), [
 	"PI_WEB_TERM_BRIDGE=pipes",
 	`PI_WEB_TOKEN=${smokeToken}`,
 	"",
-].join("\n"));
+].join("\n");
+// UTF-16LE BOM is the Windows-Notepad case that used to fail silently.
+fs.writeFileSync(path.join(deploy, ".env"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(dotEnvText, "utf16le")]));
 const childEnv = { ...process.env };
 for (const key of ["HOST", "PORT", "PI_WEB_HOST", "PI_WEB_PORT", "PI_DIR", "PI_WS", "PI_WEB_DATA_DIR", "PI_WEB_PEERS", "PI_WEB_TERM_BRIDGE", "PI_WEB_TOKEN", "PI_WEB_ENV_FILE"]) delete childEnv[key];
+// Windows covers the explicit path variable too; Linux covers discovery only.
+if (process.platform === "win32") childEnv.PI_WEB_ENV_FILE = path.join(deploy, ".env");
 let child;
 let output = "";
 try {
