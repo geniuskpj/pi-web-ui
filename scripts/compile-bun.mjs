@@ -7,7 +7,7 @@ if (!target || !outfile) throw new Error("Usage: bun run scripts/compile-bun.mjs
 const result = await Bun.build({
 	entrypoints: ["./server.mjs", "./session-worker.mjs"],
 	// Bundle every dependency too: minify + tree-shake, not just the OpenAI alias.
-	target: "esnext",
+	target: "bun",
 	// Same rule for the Bun executable: bundle every JS dependency.
 	packages: "bundle",
 	minify: { whitespace: true, identifiers: true, syntax: true },
