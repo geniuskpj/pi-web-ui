@@ -151,19 +151,19 @@ jobs:
           path: release/${{ matrix.artifact }}
           if-no-files-found: error
 
-  # Optional desktop shells (main-branch/manual builds, not every PR): Tauri uses
-  # WebView2 on Windows and WebKitGTK on Linux. The Bun server + photon WASM are
-  # embedded in each GUI executable and extracted into per-user app data at launch.
+  # Optional desktop shells (main-branch/manual builds, not every PR): ONE Ubuntu
+  # builder compiles both targets. Windows uses Tauri's documented cargo-xwin +
+  # x86_64-pc-windows-msvc path (LLVM/LLD supplies the resource compiler/linker).
   gui-binaries:
     if: github.event_name != 'pull_request'
     needs: bun-binaries
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: linux-x64, artifact: pi-web-ui-gui-linux-x64.tar.gz, packer: tar, exe: "" }
-          - { os: windows-latest, target: windows-x64, artifact: pi-web-ui-gui-windows-x64.zip, packer: zip, exe: ".exe" }
+          - { target: linux-x64, rust_target: x86_64-unknown-linux-gnu, artifact: pi-web-ui-gui-linux-x64.tar.gz, packer: tar, exe: "" }
+          - { target: windows-x64, rust_target: x86_64-pc-windows-msvc, artifact: pi-web-ui-gui-windows-x64.zip, packer: zip, exe: ".exe" }
     steps:
       - uses: actions/checkout@v4
       - name: "Download the matching Bun server"
@@ -179,26 +179,39 @@ jobs:
           tar -xzf release/pi-web-ui-bun-${{ matrix.target }}.tar.gz -C gui/src-tauri/runtime
       - name: "Stage Windows sidecar + photon for include_bytes!"
         if: matrix.packer == 'zip'
-        shell: pwsh
-        run: Expand-Archive -Path release/pi-web-ui-bun-${{ matrix.target }}.zip -DestinationPath gui/src-tauri/runtime -Force
-      - uses: dtolnay/rust-toolchain@stable
-      - name: "Install Linux WebKitGTK / Tauri prerequisites"
-        if: matrix.packer == 'tar'
         shell: bash
         run: |
+          mkdir -p gui/src-tauri/runtime
+          unzip -q release/pi-web-ui-bun-${{ matrix.target }}.zip -d gui/src-tauri/runtime
+      - uses: dtolnay/rust-toolchain@stable
+      - name: "Install the Rust target and native/cross build prerequisites"
+        shell: bash
+        run: |
+          rustup target add ${{ matrix.rust_target }}
           sudo apt-get update
-          sudo apt-get install -y build-essential curl wget file libxdo-dev libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
-      - name: "Build the desktop WebView binary"
+          sudo apt-get install -y build-essential curl wget file zip unzip libxdo-dev libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev lld llvm clang
+          test -s gui/src-tauri/icons/icon.png
+          test -s gui/src-tauri/icons/icon.ico
+      - name: "Install cargo-xwin for the Windows cross build"
+        if: matrix.packer == 'zip'
+        shell: bash
+        run: cargo install --locked cargo-xwin
+      - name: "Build the Linux desktop WebView binary"
+        if: matrix.packer == 'tar'
         working-directory: gui/src-tauri
-        run: cargo build --release
+        run: cargo build --release --target ${{ matrix.rust_target }}
+      - name: "Cross-build the Windows desktop WebView binary on Ubuntu"
+        if: matrix.packer == 'zip'
+        working-directory: gui/src-tauri
+        run: cargo xwin build --release --target ${{ matrix.rust_target }}
       - name: "Package the Linux desktop binary"
         if: matrix.packer == 'tar'
         shell: bash
-        run: tar -czf release/${{ matrix.artifact }} -C gui/src-tauri/target/release pi-web-ui-gui
+        run: tar -czf release/${{ matrix.artifact }} -C gui/src-tauri/target/${{ matrix.rust_target }}/release pi-web-ui-gui
       - name: "Package the Windows desktop binary"
         if: matrix.packer == 'zip'
-        shell: pwsh
-        run: Compress-Archive -Path gui/src-tauri/target/release/pi-web-ui-gui.exe -DestinationPath release/${{ matrix.artifact }} -Force
+        shell: bash
+        run: zip -j release/${{ matrix.artifact }} gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui.exe
       - uses: actions/upload-artifact@v4
         with:
           name: pi-web-ui-gui-${{ matrix.target }}
@@ -291,9 +304,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: linux-x64, gui_artifact: pi-web-ui-gui-linux-x64.tar.gz }
-          - { os: windows-latest, target: windows-x64, gui_artifact: pi-web-ui-gui-windows-x64.zip }
-    runs-on: ${{ matrix.os }}
+          - { target: linux-x64, gui_artifact: pi-web-ui-gui-linux-x64.tar.gz }
+          - { target: windows-x64, gui_artifact: pi-web-ui-gui-windows-x64.zip }
+    runs-on: ubuntu-latest
     needs: gui-binaries
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
     concurrency:

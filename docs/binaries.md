@@ -55,10 +55,11 @@ User requirements:
 - **Linux:** WebKitGTK 4.1 and its GTK runtime libraries. The raw Linux binary is not an AppImage;
   install your distribution's WebKitGTK package if it is not already present.
 
-No local Rust installation is needed to produce the GUI: `.github/workflows/ci.yml` installs stable
-Rust and the platform prerequisites, downloads the matching Bun artifact, and runs
-`cargo build --release` on Ubuntu and Windows. GUI sources live in `gui/src-tauri/`; the tiny loading
-page is `gui/ui/index.html`.
+No local Rust installation is needed to produce the GUI: `.github/workflows/ci.yml` uses ONE Ubuntu
+builder for both targets. Linux builds natively with `cargo build --target x86_64-unknown-linux-gnu`;
+Windows cross-builds through Tauri's documented `cargo-xwin` + LLVM/LLD path with
+`cargo xwin build --target x86_64-pc-windows-msvc`. GUI sources and their required PNG/ICO icons live
+in `gui/src-tauri/`; the tiny loading page is `gui/ui/index.html`.
 
 ## Why photon is beside, not inside, the Bun server
 
