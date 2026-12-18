@@ -46,7 +46,10 @@ try {
 	{
 		const r = await proxyGet("https://api.github.com/");
 		if (r.status === 0) check("public https still proxied", "skip", r.body.slice(0, 60));
-		else check("public https still proxied (network-dependent)", r.status === 200, `status=${r.status}`);
+		// Any upstream HTTP response (including GitHub's 403 rate/bot response)
+		// proves the validated public connection worked. Only 5xx is inconclusive.
+		else if (r.status >= 500) check("public https still proxied", "skip", `upstream HTTP ${r.status}`);
+		else check("public https still proxied (network-dependent)", r.status > 0, `upstream HTTP ${r.status}`);
 	}
 
 	// redirect hops re-enter the validated lookup: a public 302 → loopback-DNS-name

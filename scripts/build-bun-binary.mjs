@@ -47,4 +47,7 @@ for (const name of ["package.json", ".env.example", "README.md"]) {
 	fs.copyFileSync(path.join(ROOT, name), path.join(outdir, name));
 }
 fs.cpSync(path.join(ROOT, "docs"), path.join(outdir, "docs"), { recursive: true });
-console.log(`[bun-binary] wrote ${outfile} (${(fs.statSync(outfile).size / 1048576).toFixed(1)} MB) + photon_rs_bg.wasm`);
+// External pi extensions import packages from disk, not from Bun's embedded
+// module graph. Ship the production resolver tree beside the executable.
+fs.cpSync(path.join(ROOT, "node_modules"), path.join(outdir, "runtime", "node_modules"), { recursive: true, dereference: true });
+console.log(`[bun-binary] wrote ${outfile} (${(fs.statSync(outfile).size / 1048576).toFixed(1)} MB) + photon_rs_bg.wasm + runtime/node_modules`);

@@ -23,6 +23,21 @@ const piDir = path.join(root, "pi");
 const workspaceDir = path.join(root, "workspace");
 const dataDir = path.join(root, "data");
 for (const dir of [piDir, dataDir]) fs.mkdirSync(dir, { recursive: true });
+// Exercise the packaged runtime resolver, not just the embedded server bundle.
+const extensionDir = path.join(piDir, "extensions");
+fs.mkdirSync(extensionDir, { recursive: true });
+fs.writeFileSync(path.join(extensionDir, "smoke-extension.ts"), `
+import { Type } from "@earendil-works/pi-ai";
+import { defineTool } from "@earendil-works/pi-coding-agent";
+export default function (pi) {
+  pi.registerTool(defineTool({
+    name: "smoke_external_extension",
+    description: "proves external extension package resolution",
+    parameters: Type.Object({}),
+    async execute() { return { content: [{ type: "text", text: "ok" }] }; }
+  }));
+}
+`);
 
 const port = await new Promise((resolve, reject) => {
 	const listener = net.createServer();
@@ -86,10 +101,15 @@ try {
 	const sessions = await fetch(`${origin}/api/sessions`);
 	const sessionBody = await sessions.json();
 	if (!sessions.ok || !Array.isArray(sessionBody?.sessions)) throw new Error(`worker-backed /api/sessions failed (${sessions.status})`);
+	const tools = await fetch(`${origin}/api/exec/tools`, { headers: { "x-pi-web-token": smokeToken } });
+	const toolBody = await tools.json();
+	if (!tools.ok || !Array.isArray(toolBody?.tools) || !toolBody.tools.some((tool) => tool?.name === "smoke_external_extension")) {
+		throw new Error(`external extension did not load (${tools.status}): ${JSON.stringify(toolBody).slice(0, 500)}`);
+	}
 	const stopping = await fetch(`${origin}/api/server/shutdown`, { method: "POST", headers: { "x-pi-web-token": smokeToken } });
 	if (!stopping.ok) throw new Error(`authenticated shutdown failed (${stopping.status})`);
 	await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error("shutdown timed out")), 20000))]);
-	console.log(`[bun-smoke] OK: .env config, health, embedded UI + bundle, session worker, graceful shutdown (${path.basename(binary)})`);
+	console.log(`[bun-smoke] OK: .env config, health, embedded UI + bundle, session worker, external extension, graceful shutdown (${path.basename(binary)})`);
 } catch (err) {
 	console.error(`[bun-smoke] FAIL: ${err?.message || err}\n${output}`);
 	try {

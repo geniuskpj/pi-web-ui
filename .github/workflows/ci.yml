@@ -130,6 +130,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      # Extensions resolve their imports from this production-only runtime tree.
+      - run: npm prune --omit=dev
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.4"
@@ -232,6 +234,8 @@ jobs:
           cp gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui "$stage/"
           cp README.md .env.example "$stage/"
           cp -r docs "$stage/"
+          test -d gui/src-tauri/runtime/runtime/node_modules
+          cp -r gui/src-tauri/runtime/runtime "$stage/"
           tar -czf release/${{ matrix.artifact }} -C "$stage" .
       - name: "Package the Windows desktop binary + docs"
         if: matrix.packer == 'zip'
@@ -242,6 +246,8 @@ jobs:
           cp gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui.exe "$stage/"
           cp README.md .env.example "$stage/"
           cp -r docs "$stage/"
+          test -d gui/src-tauri/runtime/runtime/node_modules
+          cp -r gui/src-tauri/runtime/runtime "$stage/"
           (cd "$stage" && zip -qr "../${{ matrix.artifact }}" .)
       - uses: actions/upload-artifact@v4
         with:

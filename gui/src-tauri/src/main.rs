@@ -82,14 +82,13 @@ fn main() {
 
             let port = unused_port()?;
             let data = app.path().app_data_dir()?;
-            fs::create_dir_all(data.join("workspace"))?;
-            fs::create_dir_all(data.join("pi"))?;
+            let install_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()));
             // Per-user config wins; otherwise accept an optional .env beside the
             // desktop executable. The sidecar resolves this through PI_WEB_ENV_FILE.
             let mut env_file = data.join(".env");
             if !env_file.exists() {
-                if let Some(install_dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.to_path_buf())) {
-                    env_file = install_dir.join(".env");
+                if let Some(dir) = &install_dir {
+                    env_file = dir.join(".env");
                 }
             }
             let configured = configured_keys(&env_file);
@@ -99,19 +98,13 @@ fn main() {
                 .env("PI_WEB_ENV_FILE", env_file)
                 .env("HOST", "127.0.0.1")
                 .env("PORT", port.to_string());
-            // GUI values are defaults, not overrides: an explicitly configured
-            // directory/backend must survive the sidecar launch.
-            if !configured.contains("PI_DIR") {
-                command.env("PI_DIR", data.join("pi"));
-            }
-            if !configured.contains("PI_WS") {
-                command.env("PI_WS", data.join("workspace"));
-            }
-            if !configured.contains("PI_WEB_DATA_DIR") {
-                command.env("PI_WEB_DATA_DIR", data.join("data"));
-            }
+            // Do not invent a Tauri-specific session location: the server uses
+            // PI_DIR/web-data (or explicit .env paths), like the Bun package.
             if !configured.contains("PI_WEB_TERM_BRIDGE") {
                 command.env("PI_WEB_TERM_BRIDGE", "pipes");
+            }
+            if let Some(modules) = install_dir.map(|dir| dir.join("runtime").join("node_modules")).filter(|p| p.is_dir()) {
+                command.env("PI_WEB_RUNTIME_MODULES", modules);
             }
             *child.lock().expect("sidecar mutex") = Some(command.spawn()?);
 

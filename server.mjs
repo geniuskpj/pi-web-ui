@@ -670,6 +670,7 @@ import { diffLines } from "diff";
 const WORKSPACE_DIR = path.resolve(process.env.PI_WS || path.resolve(PI_DIR, ".."));
 const AGENT_DIR = path.resolve(PI_DIR);
 const EXT_STAGE = path.join(DATA_DIR, "ext-loader");
+const RUNTIME_MODULES = path.resolve(process.env.PI_WEB_RUNTIME_MODULES || path.join(EXEC_DIR, "runtime", "node_modules"));
 
 function allowedRootsReal() {
 	const roots = new Set();
@@ -1447,6 +1448,30 @@ const builtinTools = [
 	}] : []),
 ];
 
+// Link production packages shipped beside a Bun executable into the extension
+// stage. ESM resolution then works for user extensions without a source checkout.
+function stageRuntimeModules() {
+	if (!IS_BUN_STANDALONE || !fs.existsSync(RUNTIME_MODULES)) return;
+	const stageModules = path.join(EXT_STAGE, "node_modules");
+	const link = (source, destination) => {
+		try { fs.lstatSync(destination); return; } catch { /* new package */ }
+		fs.mkdirSync(path.dirname(destination), { recursive: true });
+		try { fs.symlinkSync(source, destination, process.platform === "win32" ? "junction" : "dir"); }
+		catch { fs.cpSync(source, destination, { recursive: true, dereference: true }); }
+	};
+	for (const entry of fs.readdirSync(RUNTIME_MODULES)) {
+		const source = path.join(RUNTIME_MODULES, entry);
+		if (entry.startsWith("@")) {
+			for (const pkg of fs.readdirSync(source)) {
+				if (entry === "@earendil-works" && pkg === "pi-coding-agent") continue; // keep our small shim
+				link(path.join(source, pkg), path.join(stageModules, entry, pkg));
+			}
+		} else {
+			link(source, path.join(stageModules, entry));
+		}
+	}
+}
+
 // extension loading: stage .pi/extensions into data/ext-loader (which carries a
 // node_modules shim for @earendil-works/pi-coding-agent), then dynamic-import.
 const extensionTools = [];
@@ -1462,6 +1487,7 @@ async function loadPiExtensions() {
 		"// everything else comes through the pi-object Proxy in the loader.\n" +
 		"export const defineTool = (t) => t;\n" +
 		"export const createAgentTool = (t) => t;\n");
+	try { stageRuntimeModules(); } catch (err) { extensionErrors.push(`runtime modules: ${err?.message || err}`); console.warn(`[ext] runtime package staging failed: ${err?.message || err}`); }
 	let staged = [];
 	try { staged = fs.readdirSync(path.join(AGENT_DIR, "extensions")).filter((f) => f.endsWith(".ts") || f.endsWith(".js")); } catch { /* no extensions dir */ }
 	for (const f of staged) {
@@ -3303,7 +3329,7 @@ const httpServer = serve({ fetch: app.fetch, port: PORT, hostname: HOST }, (info
 		writeServerInfo(serverInfoFile, {
 			kind: "pi-web-ui-server", version: 1, pid: process.pid, port: info.port, bootId: BOOT_ID,
 			startedAt: new Date().toISOString(), execPath: process.execPath,
-			script: path.resolve(process.argv[1] || path.join(__dirname, "server.mjs")), cwd: process.cwd(),
+			script: IS_BUN_STANDALONE ? path.resolve(process.execPath) : path.resolve(process.argv[1] || path.join(__dirname, "server.mjs")), cwd: process.cwd(),
 		});
 		console.log(`[pi-web] pid:       ${process.pid} (boot ${BOOT_ID}; record ${serverInfoFile})`);
 	} catch (err) {

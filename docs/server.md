@@ -249,12 +249,16 @@ parent of `PI_DIR` (assumes `.pi` is a direct child of the workspace root — wo
 
 Stages `AGENT_DIR/extensions/*.{ts,js}` into `data/ext-loader/extensions/` with a generated
 `node_modules/@earendil-works/pi-coding-agent` shim (package.json + `index.mjs` exporting
-`defineTool = t => t`), then dynamic-imports each. `mod.default(pi)` receives a Proxy: real props
-(`registerTool` collects into `extensionTools` with `_from`, `cwd`, `agentDir`); any other `pi.*` access
-returns a loud no-op function (`console.warn` per call, never silent). Failures are collected in
-`extensionErrors` (surfaced by `/api/exec/tools`). `loadPiExtensions()` is fired async during boot —
-an early `/api/exec/tools` call can race it and list no extension tools. Extension code is trusted by
-definition — same as the pi TUI loading it; the token is the trust boundary.
+`defineTool = t => t`), then dynamic-imports each. Bun packages also ship `runtime/node_modules`;
+`stageRuntimeModules()` links those production packages into the stage (junction on Windows, dir
+symlink elsewhere, copy fallback) so external imports such as `@earendil-works/pi-ai` resolve without
+a source checkout. Override the resolver root with `PI_WEB_RUNTIME_MODULES` (the GUI points it at its
+packaged runtime). `mod.default(pi)` receives a Proxy: real props (`registerTool` collects into
+`extensionTools` with `_from`, `cwd`, `agentDir`); any other `pi.*` access returns a loud no-op function
+(`console.warn` per call, never silent). Failures are collected in `extensionErrors` (surfaced by
+`/api/exec/tools`). `loadPiExtensions()` is fired async during boot — an early `/api/exec/tools` call
+can race it and list no extension tools. Extension code is trusted by definition — same as the pi TUI
+loading it; the token is the trust boundary.
 
 ## Builtin tools (`builtinTools`)
 

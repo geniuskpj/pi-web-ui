@@ -62,6 +62,9 @@ try {
 	check("PID parser rejects a different port", throws(() => parseServerInfo(info, { port: srv.port + 1 })));
 	check("boot log prints actionable stop/log lines", srv.log().includes("[pi-web] stop:") && srv.log().includes("[pi-web] log:") && srv.log().includes(`pid:       ${srv.proc.pid}`));
 	check("boot stop command preserves custom port + data dir", srv.log().includes(`--port ${srv.port}`) && srv.log().includes(`--data-dir ${JSON.stringify(srv.dataDir)}`));
+	const binaryInfo = { ...info, execPath: path.resolve("pi-web-ui.exe"), script: path.resolve("pi-web-ui.exe") };
+	check("PID parser accepts a standalone pi-web executable", parseServerInfo(binaryInfo).script === binaryInfo.script);
+	check("PID parser still rejects an unrelated script", throws(() => parseServerInfo({ ...info, script: path.resolve("other.js") })));
 
 	const noToken = await postShutdown(srv);
 	const badToken = await postShutdown(srv, { token: "definitely-wrong" });

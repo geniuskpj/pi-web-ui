@@ -33,6 +33,12 @@ are WebView2 on Windows or WebKitGTK 4.1 on Linux. See [binaries.md](binaries.md
 - Added optional Tauri desktop shells (WebView2/WebKitGTK) built by GitHub Actions; no local Rust
   installation is required. Each GUI embeds its Bun server and starts it on a loopback port. Ubuntu
   cross-builds the Windows PE64 GUI binary with cargo-xwin; CI verifies its machine type/subsystem.
+  GUI sessions now use the normal `PI_DIR/web-data` location instead of a Tauri-specific path.
+- Bun/GUI archives carry production `runtime/node_modules` for external `.pi/extensions`; the loader
+  links them into the stage, and smoke verifies an extension importing pi-ai + pi-coding-agent.
+  PID metadata accepts the known standalone executables without weakening forced-kill checks.
+- The public-HTTPS SSRF probe accepts upstream 403 responses (GitHub bot/rate limiting) as proof of
+  connectivity instead of failing CI; private/loopback bypass assertions remain strict.
 - Standalone `.env` loading now covers the executable and launch directories plus `PI_WEB_ENV_FILE`,
   UTF-8 BOM and UTF-16LE/BE files (including Windows Notepad output), and optional `export` lines.
   The native Windows/Linux smoke tests read the listener, workspace, data root and token from a
