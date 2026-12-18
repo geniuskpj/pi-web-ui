@@ -33,11 +33,12 @@ Node, Bun, Rust and `node_modules` are not required on the target machine. Keep
 `photon_rs_bg.wasm` beside the executable (the archive already has that layout).
 
 - `public/` and both JS entrypoints (`server.mjs`, `session-worker.mjs`) are embedded.
-- `runtime/node_modules` is deliberately tiny: `typebox` plus a fake `@earendil-works/pi-ai`
-  compatibility package whose only export is `Type`. Current extensions need schema builders, not the
-  OpenAI client or full pi-ai/agent-core packages. The real provider code remains inside the server
-  bundle. The loader links this shim into `ext-loader/node_modules`; `PI_WEB_RUNTIME_MODULES` can
-  point at a fuller resolver tree if an extension needs more APIs.
+- `runtime/node_modules` is deliberately tiny: a fake `@earendil-works/pi-ai` compatibility package
+  with `Type` bundled directly into it by esbuild—no separate `typebox` directory. Current extensions
+  need schema builders, not the OpenAI client or full pi-ai/agent-core packages. The real provider code
+  remains inside the server bundle. The loader links this self-contained shim into
+  `ext-loader/node_modules`; `PI_WEB_RUNTIME_MODULES` can point at a fuller resolver tree if an
+  extension needs more APIs.
 - Runtime data defaults to `~/.pi/web-data` instead of the read-only embedded filesystem. Override it
   with `PI_WEB_DATA_DIR` as usual.
 - An optional `.env` is read from beside the executable or the launch directory. Set
@@ -54,9 +55,11 @@ Node, Bun, Rust and `node_modules` are not required on the target machine. Keep
 The Tauri shell has no frontend framework or second application to maintain. It starts a **Node**
 sidecar (not Bun) on a random loopback port and navigates one native WebView to it. `server.mjs` and
 `session-worker.mjs` are bundled with esbuild, so provider code such as the OpenAI SDK stays inside
-that bundle instead of being duplicated in `runtime/node_modules`. The Node executable is embedded
-with Rust `include_bytes!` and extracted to the per-user application-data directory on launch. Closing
-the window terminates the sidecar.
+that bundle instead of being duplicated in `runtime/node_modules`. CI also generates the OpenAI client
+with esbuild (no vendored `openai.mjs`) and minifies/tree-shakes ALL imported JS dependencies (pi-ai,
+Hono, undici, ws, etc.), not only the OpenAI alias. Only non-JS assets and the self-contained extension
+shim remain external. The Node executable is embedded with Rust `include_bytes!` and extracted to the
+per-user application-data directory on launch. Closing the window terminates the sidecar.
 
 User requirements:
 

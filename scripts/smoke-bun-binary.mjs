@@ -3,6 +3,7 @@
 // and worker-backed session store answer, then use the authenticated shutdown API.
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -22,10 +23,10 @@ fs.copyFileSync(photon, path.join(deploy, "photon_rs_bg.wasm"));
 // the executable; otherwise stageRuntimeModules() has nothing to link.
 const runtime = path.join(path.dirname(binary), "runtime");
 if (!fs.existsSync(runtime)) throw new Error("runtime/ is missing beside the binary");
-for (const name of ["@earendil-works/pi-ai", "typebox"]) {
+for (const name of ["@earendil-works/pi-ai"]) {
 	if (!fs.existsSync(path.join(runtime, "node_modules", ...name.split("/")))) throw new Error(`extension runtime is missing ${name}`);
 }
-for (const name of ["openai", "@earendil-works/pi-agent-core", "hono", "preact", "marked", "highlight.js", "esbuild", "typescript"]) {
+for (const name of ["openai", "typebox", "@earendil-works/pi-agent-core", "hono", "preact", "marked", "highlight.js", "esbuild", "typescript"]) {
 	if (fs.existsSync(path.join(runtime, "node_modules", name))) throw new Error(`runtime contains server/UI-only package ${name}; pack the extension closure instead`);
 }
 fs.cpSync(runtime, path.join(deploy, "runtime"), { recursive: true, dereference: true });
@@ -84,6 +85,7 @@ if (process.platform === "win32") childEnv.PI_WEB_ENV_FILE = path.join(deploy, "
 if (nodeBundle) childEnv.PI_WEB_PACKAGED = "1";
 let child;
 let exited;
+let llm;
 let output = "";
 try {
 	child = nodeBundle
@@ -123,10 +125,37 @@ try {
 	if (!tools.ok || !Array.isArray(toolBody?.tools) || !toolBody.tools.some((tool) => tool?.name === "smoke_external_extension")) {
 		throw new Error(`external extension did not load (${tools.status}): ${JSON.stringify(toolBody).slice(0, 500)}`);
 	}
+	// End-to-end OpenAI-compatible provider check: build a real assistant turn
+	// through the same client used for chat completions, then inspect the transcript.
+	llm = http.createServer((req, res) => {
+		if (req.method !== "POST" || req.url !== "/chat/completions") { res.writeHead(404); res.end(); return; }
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		res.write('data: {"id":"chat-1","object":"chat.completion.chunk","created":1,"model":"mock-model","choices":[{"index":0,"delta":{"role":"assistant","content":"MOCK_OK"},"finish_reason":null}]}\n\n');
+		res.write('data: {"id":"chat-2","object":"chat.completion.chunk","created":1,"model":"mock-model","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n');
+		res.write('data: {"id":"chat-3","object":"chat.completion.chunk","created":1,"model":"mock-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n');
+		res.end("data: [DONE]\n\n");
+	});
+	await new Promise((r) => llm.listen(0, "127.0.0.1", r));
+	const llmUrl = `http://127.0.0.1:${llm.address().port}`;
+	const modelsJson = { providers: { mock: { baseUrl: llmUrl, api: "openai-completions", models: [{ id: "mock-model", reasoning: false, input: ["text"] }] } } };
+	fs.writeFileSync(path.join(piDir, "models.json"), JSON.stringify(modelsJson));
+	const catalog = await fetch(`${origin}/api/pi/config`);
+	if (!catalog.ok) throw new Error(`provider catalog refresh failed (${catalog.status})`);
+	const prompted = await fetch(`${origin}/api/agent/prompt`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ sessionId: "smoke-session-123456", content: "Return MOCK_OK" }),
+	});
+	const promptBody = await prompted.json();
+	if (!prompted.ok || promptBody?.accepted !== true) throw new Error(`mock provider prompt failed (${prompted.status}): ${JSON.stringify(promptBody)}`);
+	const state = await fetch(`${origin}/api/agent/session/smoke-session-123456`);
+	const stateBody = await state.json();
+	const assistantText = (stateBody?.messages || []).filter((m) => m?.role === "assistant").flatMap((m) => Array.isArray(m.content) ? m.content : []).filter((p) => p?.type === "text").map((p) => p.text).join("\n");
+	if (!assistantText.includes("MOCK_OK")) throw new Error(`mock provider returned no MOCK_OK: ${JSON.stringify(stateBody).slice(0, 800)}`);
 	const stopping = await fetch(`${origin}/api/server/shutdown`, { method: "POST", headers: { "x-pi-web-token": smokeToken } });
 	if (!stopping.ok) throw new Error(`authenticated shutdown failed (${stopping.status})`);
 	await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error("shutdown timed out")), 20000))]);
-	console.log(`[bun-smoke] OK: .env config, health, embedded UI + bundle, session worker, external extension, graceful shutdown (${path.basename(binary)})`);
+	console.log(`[bun-smoke] OK: .env config, health, embedded UI + bundle, session worker, external extension, OpenAI-compatible turn, graceful shutdown (${path.basename(binary)})`);
 } catch (err) {
 	console.error(`[bun-smoke] FAIL: ${err?.message || err}\n${output}`);
 	try {
@@ -139,6 +168,7 @@ try {
 	} catch { /* best effort */ }
 	process.exitCode = 1;
 } finally {
+	if (llm) await new Promise((r) => llm.close(r));
 	// Windows can briefly retain a worker/junction handle. Cleanup is best effort
 	// and must never hide the actual smoke result behind a secondary EPERM.
 	let cleanupError;

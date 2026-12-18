@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeExtensionRuntime } from "./extension-runtime.mjs";
+import { buildOpenAIClient } from "./build-openai-client.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
@@ -24,18 +25,9 @@ fs.mkdirSync(outdir, { recursive: true });
 
 const bun = process.env.BUN_BIN || (process.platform === "win32" ? "bun.exe" : "bun");
 const compileArgs = [
-	"build", "--compile",
-	// Project-level Bun config/env must not change a released server's behavior.
-	"--no-compile-autoload-bunfig",
-	"--no-compile-autoload-dotenv",
-	// Runtime pi extensions can have package.json main/exports maps.
-	"--compile-autoload-package-json",
-	"--asset", "./public",
-	"--target", `bun-${target}`,
-	// Workers must be explicit standalone entrypoints (Bun's documented rule).
-	"./server.mjs", "./session-worker.mjs",
-	"--outfile", outfile,
+	"run", "scripts/compile-bun.mjs", `bun-${target}`, outfile,
 ];
+await buildOpenAIClient(ROOT);
 console.log(`[bun-binary] ${target}: ${bun} ${compileArgs.join(" ")}`);
 execFileSync(bun, compileArgs, { cwd: ROOT, stdio: "inherit", env: { ...process.env, NODE_ENV: "production" } });
 
@@ -50,6 +42,6 @@ for (const name of ["package.json", ".env.example", "README.md"]) {
 fs.cpSync(path.join(ROOT, "docs"), path.join(outdir, "docs"), { recursive: true });
 // External pi extensions need only Type from pi-ai; do not duplicate OpenAI or
 // the rest of the provider runtime that is already inside the Bun executable.
-writeExtensionRuntime(ROOT, outdir);
-console.log(`[bun-binary] extension runtime: typebox + pi-ai Type shim only`);
+await writeExtensionRuntime(ROOT, outdir);
+console.log(`[bun-binary] extension runtime: self-contained pi-ai Type shim only (no typebox package)`);
 console.log(`[bun-binary] wrote ${outfile} (${(fs.statSync(outfile).size / 1048576).toFixed(1)} MB) + photon_rs_bg.wasm + minimal runtime`);

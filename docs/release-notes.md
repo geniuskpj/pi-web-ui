@@ -35,9 +35,10 @@ are WebView2 on Windows or WebKitGTK 4.1 on Linux. See [binaries.md](binaries.md
   bundled with esbuild, so OpenAI code is not duplicated on disk. Ubuntu cross-builds the Windows
   PE64 GUI binary with cargo-xwin; CI verifies its machine type/subsystem. GUI sessions use the normal
   `PI_DIR/web-data` location instead of a Tauri-specific path.
-- Bun/GUI archives use a minimal fake `pi-ai` for external `.pi/extensions`: it exports only `Type`
-  from `typebox`, which is all current extensions need. There is no second OpenAI/full pi runtime.
-  Smoke verifies the reduced package set and an importing extension.
+- Bun/GUI archives use a self-contained fake `pi-ai` for external `.pi/extensions`: `Type` is bundled
+  by esbuild, so even `typebox` is absent from `runtime/node_modules`. CI also generates the OpenAI
+  client with esbuild (no vendored file) and minifies/tree-shakes all bundled packages. Smoke verifies
+  the reduced package set and an importing extension plus a mock provider turn.
   PID metadata accepts the known standalone executables without weakening forced-kill checks.
 - The public-HTTPS SSRF probe accepts upstream 403 responses (GitHub bot/rate limiting) as proof of
   connectivity instead of failing CI; private/loopback bypass assertions remain strict.

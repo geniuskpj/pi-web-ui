@@ -191,7 +191,7 @@ Precedence: exported shell env > `PI_WEB_ENV_FILE` > `.env` next to `server.mjs`
 | `PI_DIR` | `~/.pi` | pi config dir (`auth.json`, `models-store.json`, `models.json`, `extensions/`). All `PI_*`/`PORT`/… vars may also come from a `.env` file next to `server.mjs` (see `.env.example`) |
 | `PI_WS` | parent of `PI_DIR` | workspace root — bash cwd + fs containment root |
 | `PI_WEB_DATA_DIR` | `<repo>/data` (`~/.pi/web-data` in Bun standalone) | sessions mirror, `auth-token.txt`, logs, media, pty bridge, ext-loader stage — always outside the embedded read-only filesystem |
-| `PI_WEB_RUNTIME_MODULES` | `<executable>/runtime/node_modules` | minimal extension resolver tree: `typebox` + fake `pi-ai` exporting only `Type`; linked into the ext-loader stage |
+| `PI_WEB_RUNTIME_MODULES` | `<executable>/runtime/node_modules` | self-contained fake `pi-ai` with `Type` bundled by esbuild; linked into the ext-loader stage |
 | `PORT` / `PI_WEB_PORT` | `8787` | HTTP port |
 | `HOST` / `PI_WEB_HOST` | `0.0.0.0` | listen address |
 | `PI_WEB_TOKEN` | auto-generated | blanket gate for every `/api/*` + `/ws/*` call from non-loopback peers; generated on first boot, persisted to `data/auth-token.txt` |

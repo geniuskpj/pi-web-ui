@@ -251,10 +251,11 @@ Stages `AGENT_DIR/extensions/*.{ts,js}` into `data/ext-loader/extensions/` with 
 `node_modules/@earendil-works/pi-coding-agent` shim (package.json + `index.mjs` exporting
 `defineTool = t => t`), then dynamic-imports each. Bun packages also ship `runtime/node_modules`;
 `stageRuntimeModules()` links the packaged resolver tree into the stage (junction on Windows, dir
-symlink elsewhere, copy fallback). The default tree contains `typebox` and a fake `pi-ai` package
-whose only export is `Type`; that is all current extensions import, so OpenAI and the full pi runtime
-stay inside the server bundle. Override the resolver root with `PI_WEB_RUNTIME_MODULES` when an
-extension needs a fuller API (the GUI points it at its packaged runtime). `mod.default(pi)` receives a Proxy: real props (`registerTool` collects into
+symlink elsewhere, copy fallback). The default tree is a self-contained fake `pi-ai` package with
+`Type` bundled by esbuild, so there is no separate `typebox` directory. That is all current extensions
+import, so OpenAI and the full pi runtime stay inside the server bundle. Override the resolver root
+with `PI_WEB_RUNTIME_MODULES` when an extension needs a fuller API (the GUI points it at its packaged
+runtime). `mod.default(pi)` receives a Proxy: real props (`registerTool` collects into
 `extensionTools` with `_from`, `cwd`, `agentDir`); any other `pi.*` access returns a loud no-op function
 (`console.warn` per call, never silent). Failures are collected in `extensionErrors` (surfaced by
 `/api/exec/tools`). `loadPiExtensions()` is fired async during boot — an early `/api/exec/tools` call
