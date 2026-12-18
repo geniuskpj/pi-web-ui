@@ -57,9 +57,18 @@ fn main() {
             let data = app.path().app_data_dir()?;
             fs::create_dir_all(data.join("workspace"))?;
             fs::create_dir_all(data.join("pi"))?;
+            // Per-user config wins; otherwise accept an optional .env beside the
+            // desktop executable. The sidecar resolves this through PI_WEB_ENV_FILE.
+            let mut env_file = data.join(".env");
+            if !env_file.exists() {
+                if let Some(install_dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.to_path_buf())) {
+                    env_file = install_dir.join(".env");
+                }
+            }
             let mut command = Command::new(&server);
             command
                 .current_dir(&runtime)
+                .env("PI_WEB_ENV_FILE", env_file)
                 .env("HOST", "127.0.0.1")
                 .env("PORT", port.to_string())
                 .env("PI_DIR", data.join("pi"))

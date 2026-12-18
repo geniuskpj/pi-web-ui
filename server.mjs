@@ -85,17 +85,27 @@ const __dirname = IS_BUN_STANDALONE ? import.meta.dir : path.dirname(fileURLToPa
 const EXEC_DIR = IS_BUN_STANDALONE ? path.dirname(process.execPath) : __dirname;
 
 (function loadDotEnv() {
-	try {
-		const dir = EXEC_DIR;
-		const raw = fs.readFileSync(path.join(dir, ".env"), "utf8");
-		for (const line of raw.split(/\r?\n/)) {
-			const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
-			if (!m || m[1].startsWith("#")) continue;
-			let v = m[2];
-			if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-			if (process.env[m[1]] === undefined) process.env[m[1]] = v;
-		}
-	} catch { /* no .env — defaults apply */ }
+	// PI_WEB_ENV_FILE is an explicit escape hatch (the GUI uses it too). Otherwise
+	// a standalone looks beside the executable AND in its launch directory, so a
+	// packaged Windows app never depends on the build machine's source path.
+	const candidates = [
+		process.env.PI_WEB_ENV_FILE,
+		...(IS_BUN_STANDALONE
+			? [path.join(EXEC_DIR, ".env"), path.join(process.cwd(), ".env"), path.join(__dirname, ".env")]
+			: [path.join(__dirname, ".env"), path.join(process.cwd(), ".env")]),
+	].filter(Boolean).map((file) => path.resolve(file));
+	let raw;
+	for (const file of new Set(candidates)) {
+		try { raw = fs.readFileSync(file, "utf8"); break; } catch { /* try the next location */ }
+	}
+	if (raw === undefined) return; // no .env — defaults apply
+	for (const line of raw.split(/\r?\n/)) {
+		const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
+		if (!m || m[1].startsWith("#")) continue;
+		let v = m[2];
+		if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+		if (process.env[m[1]] === undefined) process.env[m[1]] = v;
+	}
 })();
 const PUBLIC = path.join(__dirname, "public");
 // PI_DIR defaults to ~/.pi (pi's own convention) so the app runs on any machine without

@@ -31,7 +31,11 @@ are WebView2 on Windows or WebKitGTK 4.1 on Linux. See [binaries.md](binaries.md
 - Added Bun 1.4.4 standalone server builds for Linux and Windows, with the UI and session worker
   embedded and photon WASM beside the executable. CI smoke-tests clean deployments.
 - Added optional Tauri desktop shells (WebView2/WebKitGTK) built by GitHub Actions; no local Rust
-  installation is required. Each GUI embeds its Bun server and starts it on a loopback port.
+  installation is required. Each GUI embeds its Bun server and starts it on a loopback port. Ubuntu
+  cross-builds the Windows PE64 GUI binary with cargo-xwin; CI verifies its machine type/subsystem.
+- Standalone `.env` loading now covers the executable and launch directories plus `PI_WEB_ENV_FILE`.
+  The native Windows/Linux smoke tests read the listener, workspace, data root and token from `.env`.
+  GUI archives include the README, `.env.example`, and docs.
 - Chat titles now travel from the sticky server metadata through cold hydration and state frames, so
   tail-first display and compaction no longer rename a session from whichever turn is visible.
 - Thinking effort selectors honor `thinkingLevelMap` from `models.json`: `null` hides an entry,

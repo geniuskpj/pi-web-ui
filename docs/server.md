@@ -8,7 +8,7 @@ See [architecture.md](architecture.md) for the module map and trust-boundary sum
 
 ## Configuration & `.env`
 
-Precedence: exported shell env > `.env` next to `server.mjs` (parsed by a tiny built-in loader before any config is read; existing env wins; values are not exported to grandchildren) > built-in defaults. The app runs with **no** env vars set. `.env.example` documents every knob. `PI_DIR` now defaults to `~/.pi` on every platform (was a hardcoded `C:/pi-windows-x64/.pi`).
+Precedence: exported shell env > `PI_WEB_ENV_FILE` > `.env` next to `server.mjs`/the executable > `.env` in the launch directory > built-in defaults (a tiny built-in loader runs before config is read; existing env wins). The app runs with **no** env vars set. `.env.example` documents every knob. `PI_DIR` defaults to `~/.pi` on every platform. The GUI passes its per-user `.env` through `PI_WEB_ENV_FILE`, falling back to one beside the desktop executable.
 
 ## Auth (`tokenMatches`, `authorized`, `isLoopback`)
 

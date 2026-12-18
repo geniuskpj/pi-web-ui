@@ -154,6 +154,7 @@ optional `.env`, `npm start`. Bun/desktop package: unpack and run—no Node, Bun
 
 | Env | Default | Purpose |
 |---|---|---|
+| `PI_WEB_ENV_FILE` | executable/server directory, then launch directory, `.env` | explicit config-file override; exported variables still win |
 | `PI_DIR` / `PI_WS` | `~/.pi` / its parent | pi config dir · workspace root (override with `.env` — see `.env.example`; nothing needs to be exported) |
 | `PORT` / `HOST` | `8787` / `0.0.0.0` | listener |
 | `PI_WEB_TOKEN` | auto-generated | gate for `/api/*` + `/ws/*` from non-loopback peers |

@@ -184,7 +184,7 @@ pi's file and is not read here); `.pi/auth.json` etc. stay
 
 ## Environment (all optional)
 
-Precedence: exported shell env > `.env` next to `server.mjs` (or the Bun executable) > built-in defaults. The app runs with **no** env vars set. `.env.example` lists every knob.
+Precedence: exported shell env > `PI_WEB_ENV_FILE` > `.env` next to `server.mjs`/the executable > `.env` in the launch directory > built-in defaults. The app runs with **no** env vars set. `.env.example` lists every knob.
 
 | Env | Default | Purpose |
 |---|---|---|

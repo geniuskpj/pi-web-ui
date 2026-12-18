@@ -33,21 +33,28 @@ const port = await new Promise((resolve, reject) => {
 	});
 });
 const origin = `http://127.0.0.1:${port}`;
+const smokeToken = "ci-smoke-token";
+// Prove .env discovery on BOTH platforms: the listener, filesystem roots and
+// auth token come from this file, never from exported PI_* environment values.
+fs.writeFileSync(path.join(deploy, ".env"), [
+	"HOST=127.0.0.1",
+	`PORT=${port}`,
+	`PI_DIR=${piDir}`,
+	`PI_WS=${workspaceDir}`,
+	`PI_WEB_DATA_DIR=${dataDir}`,
+	"PI_WEB_PEERS=off",
+	"PI_WEB_TERM_BRIDGE=pipes",
+	`PI_WEB_TOKEN=${smokeToken}`,
+	"",
+].join("\n"));
+const childEnv = { ...process.env };
+for (const key of ["HOST", "PORT", "PI_WEB_HOST", "PI_WEB_PORT", "PI_DIR", "PI_WS", "PI_WEB_DATA_DIR", "PI_WEB_PEERS", "PI_WEB_TERM_BRIDGE", "PI_WEB_TOKEN", "PI_WEB_ENV_FILE"]) delete childEnv[key];
 let child;
 let output = "";
 try {
 	child = spawn(deployedBinary, [], {
 		cwd: deploy,
-		env: {
-			...process.env,
-			PI_DIR: piDir,
-			PI_WS: workspaceDir,
-			PI_WEB_DATA_DIR: dataDir,
-			PI_WEB_PEERS: "off",
-			PI_WEB_TERM_BRIDGE: "pipes",
-			HOST: "127.0.0.1",
-			PORT: String(port),
-		},
+		env: childEnv,
 		stdio: ["ignore", "pipe", "pipe"],
 	});
 	const exited = new Promise((resolve) => child.once("exit", resolve));
@@ -75,11 +82,10 @@ try {
 	const sessions = await fetch(`${origin}/api/sessions`);
 	const sessionBody = await sessions.json();
 	if (!sessions.ok || !Array.isArray(sessionBody?.sessions)) throw new Error(`worker-backed /api/sessions failed (${sessions.status})`);
-	const token = fs.readFileSync(path.join(dataDir, "auth-token.txt"), "utf8").trim();
-	const stopping = await fetch(`${origin}/api/server/shutdown`, { method: "POST", headers: { "x-pi-web-token": token } });
+	const stopping = await fetch(`${origin}/api/server/shutdown`, { method: "POST", headers: { "x-pi-web-token": smokeToken } });
 	if (!stopping.ok) throw new Error(`authenticated shutdown failed (${stopping.status})`);
 	await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error("shutdown timed out")), 20000))]);
-	console.log(`[bun-smoke] OK: clean deploy, health, embedded UI + bundle, session worker, graceful shutdown (${path.basename(binary)})`);
+	console.log(`[bun-smoke] OK: .env config, health, embedded UI + bundle, session worker, graceful shutdown (${path.basename(binary)})`);
 } catch (err) {
 	console.error(`[bun-smoke] FAIL: ${err?.message || err}\n${output}`);
 	try {

@@ -204,14 +204,45 @@ jobs:
         if: matrix.packer == 'zip'
         working-directory: gui/src-tauri
         run: cargo xwin build --release --target ${{ matrix.rust_target }}
-      - name: "Package the Linux desktop binary"
-        if: matrix.packer == 'tar'
-        shell: bash
-        run: tar -czf release/${{ matrix.artifact }} -C gui/src-tauri/target/${{ matrix.rust_target }}/release pi-web-ui-gui
-      - name: "Package the Windows desktop binary"
+      - name: "Verify the Ubuntu-built file is a Windows PE64 GUI executable"
         if: matrix.packer == 'zip'
         shell: bash
-        run: zip -j release/${{ matrix.artifact }} gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui.exe
+        run: |
+          python3 - <<'PY'
+          import struct
+          p = 'gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui.exe'
+          data = open(p, 'rb').read()
+          assert data[:2] == b'MZ', 'missing DOS MZ signature'
+          pe = struct.unpack_from('<I', data, 0x3c)[0]
+          assert data[pe:pe+4] == b'PE\0\0', 'missing PE signature'
+          machine = struct.unpack_from('<H', data, pe + 4)[0]
+          optional = struct.unpack_from('<H', data, pe + 24)[0]
+          subsystem = struct.unpack_from('<H', data, pe + 24 + 68)[0]
+          assert machine == 0x8664, f'not x86-64: {machine:#x}'
+          assert optional == 0x20b, f'not PE32+: {optional:#x}'
+          assert subsystem == 2, f'not a Windows GUI executable: {subsystem}'
+          print(f'validated {p}: PE32+ x86-64, Windows GUI subsystem')
+          PY
+      - name: "Package the Linux desktop binary + docs"
+        if: matrix.packer == 'tar'
+        shell: bash
+        run: |
+          stage=release/gui-${{ matrix.target }}
+          mkdir -p "$stage"
+          cp gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui "$stage/"
+          cp README.md .env.example "$stage/"
+          cp -r docs "$stage/"
+          tar -czf release/${{ matrix.artifact }} -C "$stage" .
+      - name: "Package the Windows desktop binary + docs"
+        if: matrix.packer == 'zip'
+        shell: bash
+        run: |
+          stage=release/gui-${{ matrix.target }}
+          mkdir -p "$stage"
+          cp gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui.exe "$stage/"
+          cp README.md .env.example "$stage/"
+          cp -r docs "$stage/"
+          (cd "$stage" && zip -qr "../${{ matrix.artifact }}" .)
       - uses: actions/upload-artifact@v4
         with:
           name: pi-web-ui-gui-${{ matrix.target }}
