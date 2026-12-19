@@ -38,7 +38,13 @@ are WebView2 on Windows or WebKitGTK 4.1 on Linux. See [binaries.md](binaries.md
   machine type/subsystem and runs the actual artifact through the OpenAI-compatible smoke turn. GUI
   sessions use the normal `PI_DIR/web-data` location instead of a Tauri-specific path. The GUI honors
   `PORT`/`PI_WEB_PORT` and navigates to that same port. Node release archives no longer duplicate
-  `stop.mjs`, `lib/server-info.mjs`, or `package-lock.json`; GUI staging excludes stale CLI files.
+  `stop.mjs`, `lib/server-info.mjs`, or `package-lock.json`. GUI archives no longer ship the standalone
+  Bun CLI or `photon_rs_bg.wasm` next to the GUI binary (both are embedded in it and extracted to the
+  per-user app-data directory on launch, and retired-era sidecars such as `node.exe` are cleaned up
+  there on startup). The WebView now always navigates via loopback — a wildcard `HOST` such as
+  `0.0.0.0` made the GUI hang on "Starting pi web…" (Chromium refuses `http://0.0.0.0/`) — and a
+  sidecar that exits or fails to become ready now shows the error in the window instead of spinning
+  forever.
 - Bun/GUI archives use a self-contained fake `pi-ai` for external `.pi/extensions`: `Type` is bundled
   by esbuild, so even `typebox` is absent from `runtime/node_modules`. CI also generates the OpenAI
   client with esbuild (no vendored file) and minifies/tree-shakes all bundled packages. Smoke verifies

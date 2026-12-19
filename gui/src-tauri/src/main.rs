@@ -23,6 +23,11 @@ const SERVER_NAME: &str = "pi-web-ui.exe";
 #[cfg(not(target_os = "windows"))]
 const SERVER_NAME: &str = "pi-web-ui";
 
+// photon-node reads its WASM from disk beside the executable at runtime, so it
+// must sit next to the extracted sidecar (not just in the release archive).
+const PHOTON_BYTES: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/runtime/photon_rs_bg.wasm"));
+const PHOTON_NAME: &str = "photon_rs_bg.wasm";
+
 fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if fs::read(path).map(|old| old.as_slice() == bytes).unwrap_or(false) {
         return Ok(());
@@ -32,6 +37,30 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn unused_port() -> io::Result<u16> {
     Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
+}
+
+/// A wildcard bind host (`0.0.0.0`, `::`, …) is valid for `bind(2)` but not for
+/// connecting to the sidecar nor for the WebView — Chromium refuses
+/// http://0.0.0.0/ outright (ERR_ADDRESS_INVALID). Probe and navigate via loopback.
+fn loopback_host(host: &str) -> &str {
+    match host.trim() {
+        "" | "0.0.0.0" | "0.0.0.0/0" | "::0" | "::" | "[::]" | "0:0:0:0:0:0:0:0" | "::ffff:0.0.0.0" => {
+            if host.trim().contains(':') { "::1" } else { "127.0.0.1" }
+        }
+        other => other,
+    }
+}
+
+fn url_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+fn escape_html(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 fn env_text(path: &Path) -> String {
@@ -95,6 +124,14 @@ fn main() {
                 permissions.set_mode(0o755);
                 fs::set_permissions(&server, permissions)?;
             }
+            // photon reads its WASM from disk beside the executable; without it
+            // image resizing silently degrades. Best-effort: never block startup.
+            let _ = write_if_changed(&runtime.join(PHOTON_NAME), PHOTON_BYTES);
+            // Remove sidecars from retired layouts (the Node-era GUI extracted a
+            // ~91 MB node.exe here); without this they linger forever.
+            for stale in ["node", "node.exe", "server.mjs", "session-worker.mjs", "stop.mjs"] {
+                let _ = fs::remove_file(runtime.join(stale));
+            }
 
             let port = unused_port()?;
             let data = app.path().app_data_dir()?;
@@ -138,20 +175,49 @@ fn main() {
             *child.lock().expect("sidecar mutex") = Some(command.spawn()?);
 
             let window = app.get_webview_window("main").expect("main window");
+            let poll_host = loopback_host(&app_host).to_string();
+            let child_for_poll = Arc::clone(&child);
             thread::spawn(move || {
-                for _ in 0..150 {
-                    if TcpStream::connect((app_host.as_str(), app_port)).is_ok() {
-                        let url = format!("http://{app_host}:{app_port}/")
+                let show_start_error = |detail: &str| {
+                    let safe = escape_html(detail);
+                    let html = format!(
+                        "<!doctype html><html><head><meta charset=\"utf-8\"><title>pi web</title>\
+                         <style>body{{background:#111318;color:#d7dce5;font:14px/1.6 system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0}}\
+                         main{{max-width:560px;padding:24px}}h1{{font-size:16px}}code{{background:#1c2030;padding:1px 6px;border-radius:4px}}</style>\
+                         </head><body><main><h1>pi web failed to start</h1><p>{safe}</p>\
+                         <p>Check the daily log under the pi data directory (<code>web-data/logs/</code>) or run the desktop build from a terminal to see the server output.</p></main></body></html>"
+                    );
+                    let js = format!("document.open();document.write({html:?});document.close()");
+                    let _ = window.eval(&js);
+                };
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                loop {
+                    // Sidecar died before binding (bad .env, port already in use, …)?
+                    // Surface it instead of spinning the splash forever.
+                    let exited = match child_for_poll.lock() {
+                        Ok(mut guard) => guard.as_mut().and_then(|c| c.try_wait().ok().flatten()),
+                        Err(_) => None,
+                    };
+                    if let Some(status) = exited {
+                        show_start_error(&format!("The local pi web server exited before it became ready ({status}). If the configured PORT is already in use, free it or change PORT in the .env next to the app."));
+                        return;
+                    }
+                    if TcpStream::connect((poll_host.as_str(), app_port)).is_ok() {
+                        let url = format!("http://{}:{app_port}/", url_host(&poll_host))
                             .parse()
                             .expect("loopback URL");
                         if let Err(error) = window.navigate(url) {
                             eprintln!("pi web: failed to open the local UI: {error}");
+                            show_start_error(&format!("The local UI could not be opened ({error})."));
                         }
+                        return;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        show_start_error("The local pi web server did not become ready within 30 seconds. If the configured PORT is already in use, free it or change PORT in the .env next to the app.");
                         return;
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
-                eprintln!("pi web: local server did not become ready; see the application log");
             });
             Ok(())
         })

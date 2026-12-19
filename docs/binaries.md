@@ -12,8 +12,8 @@ their jobs succeed.
 | `pi-web-ui-windows.zip` | Node on Windows | bundled server/worker, UI, Type-only extension shim, docs; no full `node_modules` |
 | `pi-web-ui-bun-linux-x64.tar.gz` | Bun, Linux x64 | standalone server + session worker + embedded UI, photon WASM, Type-only extension shim, docs |
 | `pi-web-ui-bun-windows-x64.zip` | Bun, Windows x64 | standalone server + session worker + embedded UI, photon WASM, Type-only extension shim, docs |
-| `pi-web-ui-gui-linux-x64.tar.gz` | Tauri/WebKitGTK + Bun | desktop WebView, bundled Bun server/worker, photon WASM, Type-only extension shim, docs |
-| `pi-web-ui-gui-windows-x64.zip` | Tauri/WebView2 + Bun | desktop WebView, bundled Bun server/worker, photon WASM, Type-only extension shim, docs |
+| `pi-web-ui-gui-linux-x64.tar.gz` | Tauri/WebKitGTK + Bun | desktop WebView, Bun server/worker embedded in the executable (plus photon WASM), Type-only extension shim, docs |
+| `pi-web-ui-gui-windows-x64.zip` | Tauri/WebView2 + Bun | desktop WebView, Bun server/worker embedded in the executable (plus photon WASM), Type-only extension shim, docs |
 
 The GUI job is deliberately skipped on pull requests. The two Bun server jobs run on PRs too and
 smoke-test a clean deployment before publishing anything.
@@ -30,7 +30,7 @@ npm run build:bun -- --target windows-x64  # or linux-x64
 
 Output goes to `release/bun-<target>/`. Unpack a release archive and run `pi-web-ui[.exe]` directly;
 Node, Bun, Rust and `node_modules` are not required on the target machine. Keep
-`photon_rs_bg.wasm` beside the executable (the archive already has that layout).
+`photon_rs_bg.wasm` beside the executable (the Bun archive already has that layout; the GUI extracts its embedded copy next to the sidecar on first run).
 
 - `public/` and both JS entrypoints (`server.mjs`, `session-worker.mjs`) are embedded.
 - `runtime/node_modules` is deliberately tiny: a fake `@earendil-works/pi-ai` compatibility package
@@ -57,9 +57,15 @@ sidecar on a random loopback port and navigates one native WebView to it. CI com
 worker with Bun (minify + tree-shaking), and also generates the OpenAI client with esbuild (no vendored
 `openai.mjs`). All imported JS dependencies (pi-ai, Hono, undici, ws, etc.) are bundled—there is no
 second full provider runtime. Only non-JS assets and the self-contained extension shim remain external.
-The Bun executable is embedded with Rust `include_bytes!` and extracted to the per-user application-data
-directory on launch. Closing the window terminates the sidecar. Bun also keeps a smaller memory footprint
-than the Node sidecar.
+The Bun executable and `photon_rs_bg.wasm` are embedded with Rust `include_bytes!` and extracted to the
+per-user application-data directory on launch (photon reads its WASM from disk beside the executable).
+Stale sidecars from retired layouts (e.g. the Node-era `node.exe`) are deleted from that directory on
+startup. Closing the window terminates the sidecar. Bun also keeps a smaller memory footprint
+than the Node sidecar. The WebView always navigates to the loopback address: a wildcard `HOST`
+(`0.0.0.0`/`::`) is valid for the sidecar's listener but is not a navigable address, so the GUI probes
+and loads `127.0.0.1` (or `[::1]`) while the sidecar still binds whatever `HOST` the .env sets. If the
+sidecar exits before it is ready, or does not come up within 30 seconds, the window shows the error
+instead of spinning on the splash forever.
 
 User requirements:
 
@@ -81,7 +87,9 @@ for both the listener and WebView URL. `HOST`/`PI_WEB_HOST` defaults to `127.0.0
 server's normal `PI_DIR`-based defaults unless the file sets them. `PI_WEB_PACKAGED=1` selects the same
 standalone paths as Bun.
 Boot logs name the selected config file. GUI archives include `README.md`, `.env.example`, the minimal
-`runtime/node_modules`, and `docs/`.
+`runtime/node_modules`, and `docs/` — never the standalone Bun CLI or `photon_rs_bg.wasm` (both are
+embedded in the GUI executable; the CLI is extracted at first run), and never Node/binaries from the
+retired Node sidecar.
 
 The GUI uses the same Bun artifact as `npm run build:bun -- --target <target>`; there is no separate
 Node sidecar build. CI runs the actual compiled artifact through the standalone smoke, covering `.env`,

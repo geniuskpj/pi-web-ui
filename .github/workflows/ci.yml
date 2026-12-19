@@ -233,9 +233,12 @@ jobs:
           mkdir -p "$stage"
           cp gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui "$stage/"
           cp -a gui/src-tauri/runtime/. "$stage/"
-          rm -f "$stage/stop.mjs" "$stage/server.mjs" "$stage/session-worker.mjs" "$stage/node" "$stage/node.exe"
+          # The GUI embeds the Bun sidecar + photon WASM (include_bytes!) and extracts
+          # them on first run; never ship the standalone CLI next to the GUI binary.
+          rm -f "$stage/stop.mjs" "$stage/server.mjs" "$stage/session-worker.mjs" "$stage/node" "$stage/node.exe" "$stage/pi-web-ui" "$stage/pi-web-ui.exe" "$stage/photon_rs_bg.wasm"
           test -d "$stage/runtime/node_modules"
           test ! -e "$stage/runtime/node_modules/openai"
+          test ! -e "$stage/pi-web-ui" && test ! -e "$stage/pi-web-ui.exe" && test ! -e "$stage/photon_rs_bg.wasm"
           tar -czf release/${{ matrix.artifact }} -C "$stage" .
       - name: "Package the Windows desktop binary + docs"
         if: matrix.packer == 'zip'
@@ -245,9 +248,10 @@ jobs:
           mkdir -p "$stage"
           cp gui/src-tauri/target/${{ matrix.rust_target }}/release/pi-web-ui-gui.exe "$stage/"
           cp -a gui/src-tauri/runtime/. "$stage/"
-          rm -f "$stage/stop.mjs" "$stage/server.mjs" "$stage/session-worker.mjs" "$stage/node" "$stage/node.exe"
+          rm -f "$stage/stop.mjs" "$stage/server.mjs" "$stage/session-worker.mjs" "$stage/node" "$stage/node.exe" "$stage/pi-web-ui" "$stage/pi-web-ui.exe" "$stage/photon_rs_bg.wasm"
           test -d "$stage/runtime/node_modules"
           test ! -e "$stage/runtime/node_modules/openai"
+          test ! -e "$stage/pi-web-ui.exe" && test ! -e "$stage/photon_rs_bg.wasm"
           (cd "$stage" && zip -qr "../${{ matrix.artifact }}" .)
       - uses: actions/upload-artifact@v4
         with:
