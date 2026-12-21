@@ -293,6 +293,7 @@ html.dark .pw-sessions-err {
    tabular-nums on live numbers; focus-visible ring = 2px card + 4px ring. */
 
 .pw-chat {
+	position: relative; /* the file-drop overlay anchors here */
 	flex: 1;
 	min-height: 0;
 	display: flex;
@@ -2448,3 +2449,62 @@ html.dark .pw-retry-giveup-note { color: #fbbf24; }
 @media (max-width: 800px) {
 	.pw-peer-panel { top: auto; left: 0; width: auto; height: 68vh; border-left: 0; border-top: 1px solid var(--border, #e5e5e5); box-shadow: 0 -8px 24px rgba(0,0,0,.18); }
 }
+
+/* --- device attachments + clipboard code (2026-12-22) --- */
+/* drop overlay: file drags over the whole chat column; pointer-events NONE so it can never
+   swallow the drop itself */
+.pw-chat[data-drag="1"]::after {
+	content: "⤓ Drop files to attach";
+	position: absolute;
+	inset: 8px;
+	border: 2px dashed var(--accent, #4a9eff);
+	border-radius: 12px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	font-size: 15px;
+	color: var(--accent, #4a9eff);
+	background: color-mix(in srgb, var(--accent, #4a9eff) 7%, transparent);
+	pointer-events: none;
+	z-index: 6;
+}
+/* the non-blocking paste offer (astra B2): replaces window.confirm — dismissing it does nothing,
+   and an intercepted paste is never silently lost (no timer) */
+.pw-paste-offer {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	flex-wrap: wrap;
+	padding: 6px 10px;
+	margin: 0 0 6px;
+	border: 1px dashed var(--border, #d5d5d5);
+	border-radius: 8px;
+	font-size: 12.5px;
+}
+.pw-paste-offer-label { color: var(--muted-foreground, #666); }
+.pw-paste-offer .pw-pill { font-size: 12px; padding: 3px 10px; }
+.pw-paste-offer-x { margin-left: auto; }
+/* length-stop chrome (thinking-only turns that hit the output budget) — amber, not red: the run
+   did not fail, it was TRUNCATED */
+.pw-length-chrome {
+	border-color: color-mix(in srgb, #d97706 45%, transparent);
+	background: color-mix(in srgb, #d97706 8%, transparent);
+}
+/* FilePickerDialog [Workspace | This device] panel toggle + device panel */
+.pw-panel-toggle { display: flex; gap: 6px; padding: 8px 16px 0; }
+.pw-panel-toggle .pw-mini-btn { border-radius: 999px; }
+.pw-panel-toggle .pw-panel-on { background: var(--accent, #ececec); font-weight: 600; }
+.pw-device-panel { padding: 24px 16px; display: flex; flex-direction: column; gap: 12px; align-items: flex-start; }
+.pw-device-hint { margin: 0; font-size: 12.5px; color: var(--muted-foreground, #666); max-width: 52ch; }
+.pw-device-pick {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	padding: 8px 14px;
+	border: 1px solid var(--border, #d5d5d5);
+	border-radius: 8px;
+	cursor: pointer;
+	font-size: 13px;
+}
+.pw-device-pick:hover { background: var(--accent, #ececec); }
+.pw-device-pick input[type="file"] { color: inherit; max-width: 220px; }

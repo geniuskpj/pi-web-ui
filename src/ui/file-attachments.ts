@@ -25,17 +25,26 @@ export function fileFenceLanguage(path: string): string {
 	} as Record<string, string>)[extensionOf(path)] || "";
 }
 
+/**
+ * ONE fenced block in the composer wire format. Extracted verbatim from inlineTextAttachments
+ * (2026-12-22) so the clipboard parser and the paste-offer strip can fence code with the exact
+ * same bytes — a regression test pins this output, so this must stay byte-identical.
+ */
+export function fenceCode(content: string, language = ""): string {
+	// The fence must be longer than EVERY inner backtick run. Keep the historical minimum of
+	// four for byte-for-byte wire compatibility. Loop instead of spreading every run into
+	// Math.max: a pathological file with ~100k backtick runs must not throw RangeError.
+	let longest = 3;
+	for (const m of content.matchAll(/`{3,}/g)) longest = Math.max(longest, m[0].length);
+	const fence = "`".repeat(longest + 1);
+	return `${fence}${language}\n${content}\n${fence}`;
+}
+
 /** Append files exactly as the composer always has: the prompt sent to the agent is unchanged. */
 export function inlineTextAttachments(prompt: string, files: readonly InlineTextFile[]): string {
 	let fullText = prompt;
 	for (const f of files) {
-		// The fence must be longer than EVERY inner backtick run. Keep the historical minimum of
-		// four for byte-for-byte wire compatibility. Loop instead of spreading every run into
-		// Math.max: a pathological file with ~100k backtick runs must not throw RangeError.
-		let longest = 3;
-		for (const m of f.content.matchAll(/`{3,}/g)) longest = Math.max(longest, m[0].length);
-		const fence = "`".repeat(longest + 1);
-		fullText += `\n\n--- file: ${f.path} ---\n\n${fence}${fileFenceLanguage(f.path)}\n${f.content}\n${fence}`;
+		fullText += `\n\n--- file: ${f.path} ---\n\n${fenceCode(f.content, fileFenceLanguage(f.path))}`;
 	}
 	return fullText;
 }

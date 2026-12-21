@@ -48,7 +48,12 @@ import type { Peer } from "./peer-store.js";
 // the browser half of the image policy: resize/re-encode per Settings → Data use, then upload the
 // BYTES and send a hash (no base64 up, none in the transcript, none in the session file)
 import { base64ToBlob, blobToBase64, encodeForModel, uploadImage } from "../image-encode.js";
-import { inlineTextAttachments, splitFileAttachments, type FileAttachmentSegment } from "./file-attachments.js";
+import { inlineTextAttachments, splitFileAttachments, fenceCode, type FileAttachmentSegment } from "./file-attachments.js";
+// device file attachments + clipboard code parsing (2026-12-22): pure modules, node-tested
+// (tests/device-attachments.test.mjs, tests/clipboard-code.test.mjs import them via node's type
+// stripping, so their internal imports carry .ts specifiers).
+import { readDeviceText, isDeviceTextCandidate, deviceName, uniquePath, utf8Bytes, DEVICE_MAX, DEVICE_TOTAL_MAX, PASTE_OFFER_BYTES } from "./device-attachments.ts";
+import { parseClipboardCode } from "./clipboard-code.ts";
 const ARG_PREVIEW_MAX = 160;
 const OUTPUT_TAIL_MAX = 2000;
 const PARTIAL_STORE_MAX = 4096; // cap UI-only partial strings (bash can stream MBs)
@@ -414,7 +419,8 @@ function AssistantBubble({
     retryState,
     dimmed,
     onOpenPeer,
-}: {
+    onContinue,
+    }: {
 	message: AssistantMessage;
 	streaming: boolean;
 	toolResults: Map<string, ToolResultMessage>;
@@ -427,8 +433,18 @@ function AssistantBubble({
 	onCancelRetry?: () => void;
 	retryState?: any;
 	dimmed?: boolean;
+	onContinue?: () => void;
 	}) {
 	const failed = message.stopReason === "error" || message.stopReason === "aborted";
+	// LENGTH STOP (2026-12-22, user report "thinking turn ends without any special reason"): a
+	// reasoning model can burn its WHOLE output budget on thinking — verified in the session
+	// mirrors: z-ai/glm-5.3-flash, {output:4258, reasoning:4257}, content [thinking] only,
+	// stopReason "length". The agent loop ends such a run like a normal completion (no tool
+	// calls), and the UI only chrome'd error/aborted — so the turn looked like it just stopped.
+	// Surface it, and offer a one-click follow-up (an idle PROMPT, not a steer: a finished run
+	// cannot be steered).
+	const hasText = message.content.some((c: any) => c.type === "text" && String(c.text || "").trim());
+	const hasToolCall = message.content.some((c: any) => c.type === "toolCall");
 	const showScheduledRetry = failed && !streaming && isLast && retryState?.state === "scheduled" && !!onCancelRetry;
 	return (
 	 <div class={"pw-msg pw-assistant" + (failed ? " pw-failed" : "") + (dimmed ? " pw-will-replace" : "")}>
@@ -458,6 +474,14 @@ function AssistantBubble({
 					<div key={i} class="pw-md" dangerouslySetInnerHTML={{ __html: renderMarkdownCached(part.text) }} />
 				);
 			})}
+			{message.stopReason === "length" && !streaming && (
+				<div class="pw-error-chrome pw-length-chrome" role="status">
+					<span>⚠ Output limit reached{hasText ? " — the answer may be incomplete" : " — reasoning used the whole output budget before any answer"}</span>
+					{isLast && !hasToolCall && onContinue && (
+						<button class="pw-retry" title="Send “Continue — answer now.” as a follow-up (your draft and attachments are untouched)" onClick={onContinue}>Continue</button>
+					)}
+				</div>
+			)}
 			{failed && (
 				<div class="pw-error-chrome">
 					<span>
@@ -540,6 +564,7 @@ function MessageView(props: {
 	onCancelRetry?: () => void;
 	retryState?: any;
 	onOpenFile?: (path: string) => void;
+	onContinue?: () => void;
 	}) {
 	const { message } = props;
 	if (message.role === "user") {
@@ -576,6 +601,7 @@ function MessageView(props: {
 	  retryState={props.retryState}
 	  dimmed={props.dimmed}
 	  onOpenPeer={props.onOpenPeer}
+	  onContinue={props.onContinue}
 	 />
 	);
 	if (message.role === "system-notification") return <NotificationLine message={message as SystemNotificationMessage} />;
@@ -845,6 +871,144 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 	// the open peer transcript (clicking a chip, a strip entry or the subagent tool row)
 	const [peerOpen, setPeerOpen] = useState<Peer | null>(null);
 	const [picker, setPicker] = useState<{ open: boolean; initialFile: string | null }>({ open: false, initialFile: null });
+	// the composer's text chips, mirrored for SYNCHRONOUS reads (budget checks during a read storm
+	// must see the current list, not the last render's)
+	const textFilesRef = useRef(textFiles);
+	textFilesRef.current = textFiles;
+	// DEVICE FILE ATTACHMENTS (2026-12-22): files from the USER'S DEVICE, read as UTF-8 text in
+	// the browser and attached with the EXISTING chip + inline wire format — zero server diff.
+	// Budget: reserve synchronously BEFORE the async read (the addAttachment reserve-first
+	// pattern, grok P1): N concurrent drops all see the same numbers, so each charges its path
+	// + bytes first and releases on failure / chip removal / clear (send consumed them).
+	const deviceCharges = useRef(new Map<string, { owner: symbol; bytes: number }>());
+	// in-flight device reservations (a slot is charged from reservation until commit/release) —
+	// the MAX_TEXT_ATTACH gate must count them SYNCHRONOUSLY or a burst of reads slips past the
+	// cap and every one of them fails after the fact (6.3-astra P1)
+	const deviceInFlight = useRef(0);
+	// PATHS of in-flight reservations (the restore path must not delete their charges — the owner
+	// Symbol check would otherwise abort the read silently) — 6.2-astra verify round
+	const deviceInFlightPaths = useRef(new Set<string>());
+	// which chips came from the DEVICE (vs the workspace picker) — the restore path re-charges
+	// only these (6.3-astra P1: workspace files must not pollute the device budget)
+	const deviceOrigin = useRef(new Set<string>());
+	// origin stash from the last clear (send consumes chips; a failed-send RESTORE re-charges the
+	// device chips it brings back from here) — 6.2-astra B
+	const deviceLastOrigin = useRef(new Set<string>());
+	const deviceSlotFull = () => textFilesRef.current.length + deviceInFlight.current >= MAX_TEXT_ATTACH;
+	const deviceBudgetUsed = () => { let n = 0; for (const c of deviceCharges.current.values()) n += c.bytes; return n; };
+	const releaseDevice = (path: string, owner: symbol) => {
+		const c = deviceCharges.current.get(path);
+		if (c && c.owner === owner) {
+			deviceCharges.current.delete(path);
+			deviceOrigin.current.delete(path); // a dead reservation/chip must not re-charge a later same-name workspace chip (6.2-astra B)
+		}
+	};
+	const takenDevicePaths = () => [...deviceCharges.current.keys(), ...textFilesRef.current.map((x) => x.path)];
+	/** Attach SYNTHESIZED text (a pasted-code chip): no file read, same budget + chip path.
+	 *  Returns whether the chip was ACTUALLY added — the paste offer stays open on a rejection
+		*  so the raw clipboard text is never swallowed (sol blocker #2). */
+	const addDeviceText = (base: string, content: string): boolean => {
+		const bytes = utf8Bytes(content);
+		if (bytes > DEVICE_MAX || deviceBudgetUsed() + bytes > DEVICE_TOTAL_MAX) {
+			note("that paste is too large to attach — device files cap at 256 KiB / 1 MiB total");
+			return false;
+		}
+		if (deviceSlotFull()) { note(`max ${MAX_TEXT_ATTACH} text files`); return false; }
+		const path = uniquePath(base, takenDevicePaths());
+		deviceCharges.current.set(path, { owner: Symbol(path), bytes });
+		deviceOrigin.current.add(path);
+		deviceInFlight.current += 1; // the slot is charged NOW — a same-batch burst sees it
+		setTextFiles((prev) => {
+			// the slot hands over to the chip INSIDE the updater (6.2-astra #3): decrementing in a
+			// finally would free it before textFilesRef refreshes, so two same-tick calls could both
+			// pass the gate while the second chip is silently dropped
+			deviceInFlight.current -= 1;
+			if (prev.length >= MAX_TEXT_ATTACH) { deviceCharges.current.delete(path); return prev; }
+			return [...prev, { path, content }];
+		});
+		return true;
+	};
+	/** Synchronous gates + reservation for ONE device file. Returns false (with a note) when
+	 *  rejected, so the caller can keep the native paste instead of swallowing it (sol #2). */
+	const acceptDeviceFile = (file: File): boolean => {
+		if (!file || !file.size) { note("that file is empty"); return false; }
+		if (file.size > DEVICE_MAX) { note(`"${file.name}" is over 256 KiB — device files inline into the prompt, keep them small`); return false; }
+		if (!isDeviceTextCandidate(file)) { note(`"${file.name}" does not look like text — supported: code, md, json, csv, log, …`); return false; }
+		if (deviceSlotFull()) { note(`max ${MAX_TEXT_ATTACH} text files`); return false; }
+		if (deviceBudgetUsed() + file.size > DEVICE_TOTAL_MAX) { note("device attachments are capped at 1 MiB total — remove one first"); return false; }
+		const path = uniquePath(deviceName(file.name), takenDevicePaths());
+		const owner = Symbol(path);
+		deviceCharges.current.set(path, { owner, bytes: file.size });
+		deviceOrigin.current.add(path);
+		deviceInFlight.current += 1;
+		deviceInFlightPaths.current.add(path);
+		pendingAttach.current += 1; // join the SAME send barrier as images (a fast Send must wait)
+		const release = () => releaseDevice(path, owner);
+		readDeviceText(file).then(({ content }) => {
+			const charge = deviceCharges.current.get(path);
+			if (!charge || charge.owner !== owner) return; // removed/reset while reading
+			setTextFiles((prev) => {
+				if (prev.length >= MAX_TEXT_ATTACH) { note(`max ${MAX_TEXT_ATTACH} text files`); release(); return prev; }
+				return [...prev, { path, content }];
+			});
+		}).catch((err: any) => { release(); note(err?.message || "could not read that file"); })
+			.finally(() => {
+				pendingAttach.current -= 1;
+				deviceInFlight.current -= 1;
+				deviceInFlightPaths.current.delete(path);
+			});
+		return true;
+	};
+	const addDeviceFiles = (files: File[]) => { for (const f of files) acceptDeviceFile(f); };
+	/** Chip removal MUST release its budget charge (sol blocker #1): without this, four removed
+	 *  256 KiB chips would still own their 1 MiB and every later attach would be refused. */
+	const removeTextFile = (p: string) => {
+		deviceCharges.current.delete(p);
+		deviceOrigin.current.delete(p);
+		setTextFiles((prev) => prev.filter((x) => x.path !== p));
+	};
+	// the composer reads this state at send time via props; the offer is ONLY cleared deliberately
+	// (accepted action, ✕, a newer paste, an accepted send) — never by a timer, so intercepted
+	// clipboard text is never silently lost (astra B2-1)
+	const [pasteOffer, setPasteOffer] = useState<{ raw: string; content: string; lang: string; cleanup: boolean } | null>(null);
+	// FILE DROP on the whole chat column: highlight only file drags, depth-counted (child
+	// enter/leave must not flicker), preventDefault on dragover AND drop — a missed default makes
+	// the BROWSER NAVIGATE to the dropped file. Images → the image funnel, rest → device text.
+	const dropDepth = useRef(0);
+	const [dragOver, setDragOver] = useState(false);
+	const dragIsFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes("Files");
+	const onDragEnterRow = (e: DragEvent) => { if (!dragIsFiles(e)) return; e.preventDefault(); if (++dropDepth.current === 1) setDragOver(true); };
+	const onDragLeaveRow = () => { if (dropDepth.current && --dropDepth.current === 0) setDragOver(false); };
+	const onDragOverRow = (e: DragEvent) => { if (dragIsFiles(e)) e.preventDefault(); };
+	const onDropRow = (e: DragEvent) => {
+		if (!dragIsFiles(e)) return;
+		e.preventDefault(); e.stopPropagation();
+		dropDepth.current = 0; setDragOver(false);
+		const files = Array.from(e.dataTransfer?.files ?? []);
+		const imgs = files.filter((f) => f.type.startsWith("image/"));
+		const rest = files.filter((f) => !f.type.startsWith("image/"));
+		for (const f of imgs) void addAttachment(f.name || "dropped-image", { blob: f });
+		if (rest.length) addDeviceFiles(rest);
+	};
+	// LENGTH-STOP CONTINUE: a small follow-up prompt that does NOT touch the draft/attachments.
+	// Latched against double-clicks; the latch EXPIRES on its own (a hung prompt must not lock
+	// the button out, a late completion must not clear a newer latch).
+	const continuingUntil = useRef(0);
+	const continueRun = () => {
+		if ((agent as any).state?.isStreaming) return; // a run is live — nothing to continue (sol #6)
+		if (Date.now() < continuingUntil.current) return;
+		// the latch EXPIRES on its own — a hung/slow prompt must not lock Continue out forever, and
+		// a late completion must not clear a NEWER latch (sol #6)
+		continuingUntil.current = Date.now() + 5000;
+		note("↻ continue — asking the model for the answer");
+		try {
+			void Promise.resolve(agent.prompt("Continue — answer now."))
+				.catch((err: any) => note(err?.message || "continue failed"));
+		} catch (err: any) { // a SYNCHRONOUS throw bypasses .catch (sol #6)
+			continuingUntil.current = 0;
+			note(err?.message || "continue failed");
+		}
+	};
 	// terminal dock state (panel itself is src/ui/terminal.tsx; opened from the
 	// header button or a bash tool row's "↗ terminal")
 	const [termOpen, setTermOpen] = useState(false);
@@ -1528,7 +1692,8 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 	const summaryIdx = state.messages.findIndex((m: any) => m?.isCompactionSummary);
 
 	return (
-		<div class="pw-chat">
+		<div class="pw-chat" data-drag={dragOver ? "1" : undefined}
+			onDragEnter={onDragEnterRow} onDragLeave={onDragLeaveRow} onDragOver={onDragOverRow} onDrop={onDropRow}>
 			<div class="pw-scroll" ref={scrollRef} onScroll={onScroll} onWheel={unstick} onTouchStart={unstick}>
 				<div class="pw-thread">
 				 {continuation && (
@@ -1579,6 +1744,7 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 						onRetryNow={retry}
 						onCancelRetry={onCancelRetry}
 						retryState={retryState}
+						onContinue={continueRun}
 						onOpenPeer={setPeerOpen}
 						onOpenFile={openFileViewer}
 						/>
@@ -1657,7 +1823,7 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 				getImages={() => imagesRef.current}
 				pendingAttach={pendingAttach}
 				attachNote={attachNote}
-				onRemoveTextFile={(p) => setTextFiles((prev) => prev.filter((x) => x.path !== p))}
+				onRemoveTextFile={removeTextFile}
 				onRemoveImage={(idx) => setImages((prev) => prev.filter((_, j) => j !== idx))}
 				onAddImage={(name, data, mimeType, hash) => {
 					// data is base64 (a forwarded or recalled image) or a Blob (a paste); a hash means the bytes
@@ -1665,13 +1831,38 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 					void addAttachment(name, typeof data === "string" ? { base64: data, mimeType, hash } : { blob: data, mimeType, hash }, { encode: !hash });
 				}}
 				onNote={note}
+				pasteOffer={pasteOffer}
+				onPasteOffer={setPasteOffer}
+				onDeviceFile={acceptDeviceFile}
+				onDeviceText={addDeviceText}
 				onOpenPicker={() => setPicker({ open: true, initialFile: null })}
 				onOpenFile={openFileViewer}
 				onClearAttachments={() => {
+					deviceCharges.current.clear(); // sent chips are consumed — their budget is free again
+					// origin moves to a stash (NOT deleted): a failed-send RESTORE must be able to
+					// re-charge the device chips it brings back (6.2-astra B)
+					deviceLastOrigin.current = new Set(deviceOrigin.current);
+					deviceOrigin.current.clear();
 					setTextFiles([]);
 					setImages([]);
 				}}
 				onRestoreAttachments={(files, imgs) => {
+					// Rebuild charges WITHOUT replacing the map wholesale (6.3-astra P1): a wholesale
+					// replacement (a) charged workspace chips that never belonged to the device budget
+					// and (b) invalidated the owner Symbols of IN-FLIGHT reads, which then abort
+					// silently. Keep IN-FLIGHT reservations untouched, re-charge only device-origin
+					// chips (current origin OR the send-consumed stash), drop the rest.
+					const keep = new Set(files.map((f) => f.path));
+					for (const p of [...deviceCharges.current.keys()]) {
+						if (!keep.has(p) && !deviceInFlightPaths.current.has(p)) deviceCharges.current.delete(p);
+					}
+					const origin = (p: string) => deviceOrigin.current.has(p) || deviceLastOrigin.current.has(p);
+					for (const f of files) {
+						if (!origin(f.path) || deviceCharges.current.has(f.path)) continue;
+						deviceCharges.current.set(f.path, { owner: Symbol(f.path), bytes: utf8Bytes(f.content) });
+					}
+					for (const p of [...deviceOrigin.current]) if (!keep.has(p) && !deviceInFlightPaths.current.has(p)) deviceOrigin.current.delete(p);
+					for (const p of [...deviceLastOrigin.current]) if (keep.has(p)) { deviceOrigin.current.add(p); deviceLastOrigin.current.delete(p); }
 					setTextFiles(files);
 					setImages(imgs);
 				}}
@@ -1698,6 +1889,7 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 				open={picker.open}
 				initialFile={picker.initialFile}
 				onPick={addPicked}
+				onDeviceFiles={addDeviceFiles}
 				onClose={() => setPicker((p) => ({ ...p, open: false }))}
 			/>
 		</div>
@@ -1769,6 +1961,10 @@ export function Editor({
 	getImages,
 	pendingAttach,
 	attachNote,
+	pasteOffer,
+	onPasteOffer,
+	onDeviceFile,
+	onDeviceText,
 	onRemoveTextFile,
 	onRemoveImage,
 	onAddImage,
@@ -1789,6 +1985,10 @@ export function Editor({
 	/** In-flight encodes/uploads; send() waits for this to reach 0 before it reads the list. */
 	pendingAttach: { current: number };
 	attachNote: string;
+	pasteOffer: { raw: string; content: string; lang: string; cleanup: boolean } | null;
+	onPasteOffer: (offer: { raw: string; content: string; lang: string; cleanup: boolean } | null) => void;
+	onDeviceFile: (file: File) => boolean;
+	onDeviceText: (base: string, content: string) => boolean;
 	onRemoveTextFile: (path: string) => void;
 	onRemoveImage: (idx: number) => void;
 	onAddImage: (name: string, data: string | Blob, mimeType: string, hash?: string) => void;
@@ -1889,14 +2089,61 @@ export function Editor({
 	}, [value]);
 
 	// --- attachments (state in ChatView; this component renders + pastes) ---
-	// clipboard paste: images → attach; text pastes normally. iOS can hand us
-	// HEIC/AVIF which vision APIs reject — MIME allowlist + size cap (grok p7).
+	// Insert at the CURRENT caret (offer actions, auto-fence): splice the controlled value and
+	// restore the caret after the insertion on the next render (pendingSel) — astra B2-1.
+	const pendingSel = useRef<number | null>(null);
+	const insertAtSelection = (s: string): boolean => {
+		if (composing.current) return false; // never clobber a live IME composition (sol #5)
+		const ta = taRef.current;
+		if (!ta) { setValue((v) => v + s); return true; }
+		// the textarea normalizes CRLF to LF — offsets computed on raw bytes would drift (sol #4)
+		const ins = s.replace(/\r\n?/g, "\n");
+		const a = ta.selectionStart ?? ta.value.length;
+		const b = ta.selectionEnd ?? a;
+		const next = ta.value.slice(0, a) + ins + ta.value.slice(b);
+		if (next === ta.value) { // no render will fire → the [value] effect would leave pendingSel stale
+			try { ta.focus(); ta.setSelectionRange(a + ins.length, a + ins.length); } catch { /* older engines */ }
+			return true;
+		}
+		pendingSel.current = a + ins.length;
+		setValue(next);
+		return true;
+		};
+	/** Insert a fenced block as a CODE BLOCK, not mid-word (sol #3): pad with newlines when the
+	 *  caret is not already at a line boundary. Used by auto-fence AND “Clean & insert”. */
+	const insertFenced = (content: string, lang: string): boolean => {
+		const ta = taRef.current;
+		const a = ta?.selectionStart ?? 0;
+		const b = ta?.selectionEnd ?? 0;
+		const v = ta?.value ?? "";
+		const before = a > 0 && v[a - 1] !== "\n" ? "\n" : "";
+		const after = b < v.length && v[b] !== "\n" ? "\n" : "";
+		return insertAtSelection(before + fenceCode(content, lang) + after);
+	};
+	useLayoutEffect(() => {
+		if (pendingSel.current == null) return;
+		const ta = taRef.current;
+		if (!ta) return;
+		const p = pendingSel.current;
+		pendingSel.current = null;
+		ta.focus();
+		try { ta.setSelectionRange(p, p); } catch { /* older engines */ }
+	}, [value]);
+	// clipboard paste (2026-12-22 redesign): FILE items first (images → the image funnel, other
+	// files → the device-text funnel — only an ACTUAL routed file preventDefaults, astra B4-2);
+	// then text: recognized code either auto-fences (the byte-identical formatting-only case) or
+	// parks in a NON-BLOCKING offer strip (cleanup needed or ≥64KiB) — never a silent transform.
+	// iOS can hand us HEIC/AVIF which vision APIs reject — MIME allowlist + size cap (grok p7).
 	const PASTE_MIME = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 	const onPaste = (e: ClipboardEvent) => {
 		const items = e.clipboardData?.items;
 		if (!items) return;
-		for (const item of items) {
-			if (item.kind === "file" && item.type.startsWith("image/")) {
+		if (composing.current || (e as any).isComposing) return; // IME mid-composition: never intercept (sol #5)
+		onPasteOffer(null); // every paste clears the previous offer — no timer, no silent loss
+		let routedFile = false;
+		for (const item of Array.from(items)) {
+			if (item.kind !== "file") continue;
+			if (item.type.startsWith("image/")) {
 				const file = item.getAsFile();
 				if (!file) continue;
 				if (!PASTE_MIME.has(item.type)) {
@@ -1910,10 +2157,26 @@ export function Editor({
 					continue;
 				}
 				e.preventDefault(); // image wins over any text representation
+				routedFile = true;
 				// the Blob travels as-is: the encode+upload funnel (ChatView.addAttachment) decodes it once,
 				// capped, so a 12MP pasted photo is never materialised here
 				onAddImage(file.name || "pasted-image", file, file.type || "image/png");
+			} else {
+				const file = item.getAsFile();
+				// preventDefault ONLY when the file is actually accepted — a rejection keeps the
+				// native paste so the clipboard content is never swallowed (sol blocker #2)
+				if (file && onDeviceFile(file)) { e.preventDefault(); routedFile = true; }
 			}
+		}
+		const raw = e.clipboardData?.getData("text/plain") || "";
+		if (!raw || routedFile) return; // mixed clipboard: files routed, text pastes natively
+		const parsed = parseClipboardCode(raw);
+		if (!parsed) return; // prose / weak evidence / over budget → native paste
+		e.preventDefault(); // we own this paste from here on
+		if (!parsed.cleanup && utf8Bytes(raw) < PASTE_OFFER_BYTES) {
+			insertFenced(parsed.content, parsed.lang); // formatting-only: content === raw
+		} else {
+			onPasteOffer({ raw, content: parsed.content, lang: parsed.lang, cleanup: parsed.cleanup });
 		}
 	};
 	// recomputed per render (cheap matchMedia) — a settings change applies on the
@@ -1975,6 +2238,7 @@ export function Editor({
 				}
 			}
 			setValue(""); // clear only once we know we can send
+			onPasteOffer(null); // an accepted send consumes the offer's raw paste (astra B2-1)
 			// inline text attachments as fenced blocks (fence length > any inner backtick run) +
 			// send images via the images param. The shared serializer pins the EXISTING wire format;
 			// UserBubble parses the same blocks for its collapsed display.
@@ -2086,6 +2350,19 @@ export function Editor({
 	return (
 		<div class="pw-editor">
 			<div class="pw-composer" data-streaming={streaming ? "1" : undefined}>
+				{pasteOffer && (
+					<div class="pw-paste-offer" role="status">
+						<span class="pw-paste-offer-label">📋 code paste · {Math.max(1, Math.round(utf8Bytes(pasteOffer.raw) / 1024))} KB{pasteOffer.cleanup ? " · artifacts detected" : ""}</span>
+						<button type="button" class="pw-pill" onClick={() => { const o = pasteOffer; if (insertFenced(o.content, o.lang)) onPasteOffer(null); }}>
+							{pasteOffer.cleanup ? "Clean & insert" : "Insert fenced"}
+						</button>
+						<button type="button" class="pw-pill" title={"Attach as a text file chip — the " + (pasteOffer.cleanup ? "cleaned" : "raw") + " text"} onClick={() => { const o = pasteOffer; if (onDeviceText(`pasted-code.${o.lang === "powershell" ? "ps1" : o.lang || "txt"}`, o.content)) onPasteOffer(null); }}>
+							Attach as file
+						</button>
+						<button type="button" class="pw-pill" onClick={() => { const o = pasteOffer; if (insertAtSelection(o.raw)) onPasteOffer(null); }}>Paste as-is</button>
+						<button type="button" class="pw-pill pw-paste-offer-x" title="Dismiss — nothing was inserted" onClick={() => onPasteOffer(null)}>✕</button>
+					</div>
+				)}
 				{(textFiles.length > 0 || images.length > 0 || attachNote) && (
 					<div class="pw-attach-strip">
 						{textFiles.map((f) => (

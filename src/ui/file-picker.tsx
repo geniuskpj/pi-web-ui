@@ -123,14 +123,20 @@ export function FilePickerDialog({
 	open,
 	initialFile,
 	onPick,
+	onDeviceFiles,
 	onClose,
 }: {
 	open: boolean;
 	/** workspace-relative path — opens the explorer with this file previewed (user request) */
 	initialFile?: string | null;
 	onPick: (file: PickedFile) => void;
+	/** device files picked from THIS browser (2026-12-22): read as text + attached by the ChatView */
+	onDeviceFiles?: (files: File[]) => void;
 	onClose: () => void;
 }) {
+	// ONE 📎 entry point (astra B1): [Workspace | This device] segmented INSIDE the dialog —
+	// the composer keeps a single phone-sized button, and paste/drop bypass the dialog anyway.
+	const [panel, setPanel] = useState<"workspace" | "device">("workspace");
 	const [path, setPath] = useState<string | null>(null); // current dir, workspace-relative
 	const [entries, setEntries] = useState<Entry[]>([]);
 	const [error, setError] = useState("");
@@ -487,6 +493,12 @@ export function FilePickerDialog({
 						</button>
 					</span>
 				</div>
+				<div class="pw-panel-toggle" role="tablist" aria-label="Attachment source">
+					<button type="button" class={"pw-mini-btn" + (panel === "workspace" ? " pw-panel-on" : "")} onClick={() => setPanel("workspace")}>Workspace</button>
+					<button type="button" class={"pw-mini-btn" + (panel === "device" ? " pw-panel-on" : "")} onClick={() => setPanel("device")}>This device</button>
+				</div>
+				{/* workspace selections survive panel switches: HIDDEN, never unmounted (astra B1) */}
+				<div class="pw-ws-body" style={{ display: panel === "workspace" ? undefined : "none" }}>
 				<div class="pw-file-crumbs">
 					{crumbs.map((c) => (
 						<span key={c.target || "root"}>
@@ -715,6 +727,25 @@ export function FilePickerDialog({
 						)}
 					</div>
 				</div>
+				</div>
+				{panel === "device" && (
+					<div class="pw-device-panel">
+						<p class="pw-device-hint">Attach a TEXT file from this device (code, md, json, csv, log, …). It rides inline in the prompt — 256 KiB per file, 1 MiB total.</p>
+						<label class="pw-device-pick">
+							<input
+								type="file"
+								multiple
+								onChange={(e) => {
+									const input = e.currentTarget;
+									const files = Array.from(input.files ?? []);
+									if (files.length && onDeviceFiles) onDeviceFiles(files);
+									input.value = ""; // the same file can be picked again
+								}}
+							/>
+							Choose files…
+						</label>
+					</div>
+				)}
 				{checked.size > 0 && (
 					<div class="pw-attach-bar">
 						<span class="pw-attach-count">{checked.size} selected</span>
