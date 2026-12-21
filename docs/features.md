@@ -1,5 +1,5 @@
 # Features & implementation notes
-Updated 2026-12-21
+Updated 2026-12-22
 
 > 원본은 운영 한계, 보안 경계, 실패 시 동작과 테스트 근거를 더 잘 설명합니다.  
 > 정리본은 변경 이력을 걷어내 읽기 쉽지만, 실제 사용과 문제 해결에 필요한 조건까지 일부 생략합니다.
@@ -54,6 +54,13 @@ Browser tabs <── /ws/sync runtime frames ──────── Session hu
 - A lightweight server-side shim loads the user's `.pi/extensions/*.ts`. `PI_WEB_TOOLS` optionally restricts which tools can run.
 - Filesystem tools and workspace file endpoints use the same realpath-based containment checks. File endpoints take workspace-relative paths and require the token, including from loopback.
 - `edit` accepts a path nested in `edits[]` as a fallback. If no path is present, the error shows the expected call shape.
+
+## Pi extensions (custom tools)
+
+- `server.mjs` stages `.pi/extensions/*.ts` into `<data>/ext-loader/` on every boot and extension reload: a `node_modules` shim exposes only `defineTool`/`createAgentTool` identities for `@earendil-works/pi-coding-agent`, real runtime packages (e.g. `@earendil-works/pi-ai`) are symlinked, and the loader calls the module's `default(pi)` with a Proxy that supports `registerTool`, `cwd`, and `agentDir`. Any other `pi.*` call is a loud no-op (`[ext] <file>: pi.<name>() not implemented in web loader`).
+- Only `export default function (pi)` modules are accepted; tools register via `pi.registerTool({...})` and run in the server process with the same machine trust as the pi TUI (the API token is the trust boundary; `PI_WEB_TOOLS` narrows the list).
+- **Failure mode:** an extension that fails to import (e.g. a TS syntax error) is dropped with a `[ext] <file> failed: …` warning in the server log and an entry in `extensionErrors` (exposed via `GET /api/debug/state`). This is SILENT to chat users — a broken extension just means its tools are absent. Review task: surface a boot banner + diag-panel entry (open item, 2026-12-22). A real incident: `hanchat.ts` shipped two syntax typos (an orphaned string in a `description` object and a missing comma), so its three tools never registered while the other extensions loaded.
+- The system prompt's `<tools>` section is GENERATED from the allow list in the PREVIOUS format (user decision 2026-12-22, designed with gpt-6.2-astra): one `- name: description` bullet per allow-listed tool, plus the standing custom-tools line. The hub passes the ACTUAL per-session tool objects (`getTools` result — PI_WEB_TOOLS-filtered, peers without `subagent`) into `resolveSystemPrompt`, which appends the section after the prompt-file body (the built-in path renders the same section via its own `<tools>` wrapper). `.pi/WEB_SYSTEM.md`'s hand-maintained tool bullets were removed — the generated section replaces them and survives extension hot-reloads. Omitting `tools` entirely keeps the file verbatim (embedder back-compat). Tests: `node tests/system-prompt.test.mjs` (T1–T5 pin body preservation, name+description bullets, once-only placement, and allow-list propagation).
 
 ### Fetch
 
@@ -144,6 +151,14 @@ Browser tabs <── /ws/sync runtime frames ──────── Session hu
 - An exhausted budget shows “auto-retry gave up after N attempt(s) — press Retry to try again.”
 - `lib/retry-policy.mjs` is tested deterministically. `tests/retry.test.mjs` covers consecutive Kimi 503s.
 - `npm run test:retry` uses pi-ai's faux provider. No network or keys are needed. It checks retry at the failure point, transcript and tool-call deduplication, automatic recovery and exhaustion, non-retryable errors, version survival, and refusal to retry a healthy turn.
+
+## Chat attachments
+
+- **Workspace text files** (the picker) and **device text files** (this device) share one chip type and one wire format: the prompt carries `--- file: <path> ---` plus a fenced block whose fence is longer than every inner backtick run. The agent, hub, and server never see a difference; a 19-case regression suite pins the serializer bytes.
+- **Device files** (`src/ui/device-attachments.ts`) are read as UTF-8 text in the browser and attached through the existing chips. Gates: 256 KiB per file, 1 MiB total per composer, extension/`text/*` allowlist, fatal UTF-8 decode, control-character scan. The budget is reserved synchronously BEFORE the async read (per-path `{owner, bytes}` charges; released on read failure, chip removal, and clear-after-send) and in-flight reservations count against the 6-text-chip cap so a burst cannot slip past it. Surfaces: the 📎 dialog's [Workspace | This device] panel (workspace selections survive the switch), non-image clipboard file items, and file drag-drop anywhere in the chat column (depth-counted highlight; `preventDefault` on dragover AND drop — a missed default makes the browser navigate to the dropped file).
+- **Clipboard code parsing** (`src/ui/clipboard-code.ts`, pure, no deps) recognizes code pastes and normalizes copy artifacts: editor line-number gutters (`123  code`, `123: code`, `123→code` — same delimiter class on every gutter line, strictly sequential numbers at column 0), terminal prompts (`$`, `PS C:\…>` on every nonblank line), zero-width-space prefixes, CRLF/lone-CR line endings. It abstains (native paste) on prose, mixed artifacts, already-fenced text, and over-budget input (256 KiB, 20k lines, 8,192 chars/line, all checked before heavy scanning). A paste whose content is byte-identical to the clipboard auto-inserts as a fenced code block; any content-changing cleanup is offered by a non-blocking strip above the composer — **Clean & insert / Attach as file / Paste as-is / ✕** — never a silent transform, never `window.confirm`.
+- **Length stops:** a reasoning model can spend its whole output budget on thinking and end with `stopReason: "length"` and no answer (observed: `output: 4258, reasoning: 4257` on z-ai/glm-5.3-flash). The assistant row renders an amber "⚠ Output limit reached …" with a **Continue** button that sends “Continue — answer now.” as an idle prompt (never a steer; latched against double-clicks). The hub does not auto-continue.
+- Paste/drop flows reuse the image funnel's in-flight counter, so `send()` waits for device reads exactly like image encodes. Tests: `node tests/file-attachments.test.mjs`, `node tests/device-attachments.test.mjs`, `node tests/clipboard-code.test.mjs` (node ≥ 24 strips the pure TS modules' types).
 
 ## Compaction
 
