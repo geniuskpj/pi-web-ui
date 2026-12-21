@@ -275,7 +275,12 @@ export class AgentHub {
 			// configured, otherwise a built-in prompt composed in code — so this is never
 			// undefined in practice, and the `systemPrompt ? … : …` belt-and-braces stays
 			// for embedders that pass no resolver at all.
-			const basePrompt = this.getSystemPrompt();
+			// the system prompt's <tools> section must list EXACTLY the tools this session gets
+			// (user decision 2026-12-22): compute the per-session list once and share it — a peer's
+			// prompt never names `subagent`, a PI_WEB_TOOLS-filtered deploy never names filtered
+			// tools. Objects ({name, description}) so the section renders the previous bullet format.
+			const sessionTools = this.getTools(sessionId, { role, kind: isPeer ? "peer" : "user", depth: isPeer ? 1 : 0, parentSession });
+			const basePrompt = this.getSystemPrompt(sessionTools.map((t) => ({ name: t.name, description: t.description })));
 			const systemPrompt = isPeer ? composeRolePrompt(role, { parentPrompt: basePrompt }) : basePrompt;
 			const agent = new Agent({
 				streamFn: effectiveStreamFn, // pi-ai 1.4.0 requires it; arena passes its own
@@ -288,7 +293,7 @@ export class AgentHub {
 					messages: messages ? normalizeRestoredMessages(hydrateImageData(messages, this.media)) : [],
 					...(systemPrompt ? { systemPrompt } : {}),
 					// the SERVER narrows this per session: a peer gets its role's tools, never `subagent`
-					tools: this.getTools(sessionId, { role, kind: isPeer ? "peer" : "user", depth: isPeer ? 1 : 0, parentSession }),
+					tools: sessionTools,
 				},
 			});
 			agent.getApiKey = (provider) => this._apiKeyFor(provider);

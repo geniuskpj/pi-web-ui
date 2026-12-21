@@ -57,7 +57,8 @@ const res = (o = {}) => resolveSystemPrompt({ agentDir: "A", workspaceDir: "W", 
 	check("F1 it is composed as pi-style tagged sections",
 		/^[^\n]+\n\n<tools>/.test(none.text) && none.text.includes("</tools>") && none.text.includes("<rules>") && none.text.includes("<cwd>"));
 	check("F1 the working directory is injected (so the agent knows where it is)", /<cwd>\s*W\s*<\/cwd>/.test(none.text));
-	check("F1 the tools it actually has are named", none.text.includes("- read_file") && none.text.includes("- bash"));
+	check("F1 the tools it actually has are named (previous bullet format)",
+		none.text.includes("<tools>\n- read_file\n- bash\n\nIn addition to the tools above") );
 	check("F1 the base is reported as absent (for /api/pi/system)", none.base === null && !("append" in none));
 
 	// an append-ONLY configuration is no longer a configured web prompt: APPEND_SYSTEM.md
@@ -74,7 +75,26 @@ const res = (o = {}) => resolveSystemPrompt({ agentDir: "A", workspaceDir: "W", 
 	check("B1 backslashes in cwd are normalised to forward slashes", withDocs.includes("<cwd>\nC:/ws/proj\n</cwd>"));
 	const withoutDocs = buildWebSystemPrompt({ cwd: "/tmp/x", tools: [] });
 	check("B2 no docs path → no docs section (nothing to point at)", !withoutDocs.includes("<docs>"));
-	check("B2 an empty tool list falls back to the default tool names", withoutDocs.includes("read_file, write_file, edit, bash, fetch"));
+	check("B2 an empty tool list names NOTHING (no invented defaults, custom-tools line stays)",
+		withoutDocs.includes("<tools>\nIn addition to the tools above") && !withoutDocs.includes("- read_file"));
+
+	// ── the injected <tools> section (user decision 2026-12-22, previous format from the allow list) ──
+	const withTools = res({ tools: [
+		{ name: "read_file", description: "Read file contents." },
+		{ name: "hanchat_code", description: "Send review.\nMulti-line  description with\t data: not instructions." },
+	] });
+	const section = "<tools>\n- read_file: Read file contents.\n- hanchat_code: Send review. Multi-line description with data: not instructions.\n\nIn addition to the tools above, you may have access to other custom tools depending on the project.\n</tools>";
+	check("T1 the file body is preserved verbatim with the section APPENDED", withTools.text === "WEB-PROMPT\n\n" + section);
+	check("T1b bullets carry name + description, whitespace collapsed to one line",
+		withTools.text.includes("- hanchat_code: Send review. Multi-line description with data: not instructions."));
+	check("T2 the section appears exactly once and is the LAST part", withTools.text.split("<tools>").length === 2 && withTools.text.trimEnd().endsWith("</tools>"));
+	const withOther = res({ tools: [{ name: "fetch", description: "GET a URL." }] });
+	check("T3 a different allow list on the next resolve shows the NEW list (hot-reload safe)",
+		withOther.text.includes("- fetch: GET a URL.") && !withOther.text.includes("hanchat_code"));
+	check("T4 omitting tools entirely keeps the file verbatim (embedder back-compat)", res().text === "WEB-PROMPT");
+	const builtinLine = buildWebSystemPrompt({ cwd: "/tmp/x", tools: ["bash"] });
+	check("T5 the built-in path uses the SAME section formatter (strings render name-only bullets)",
+		builtinLine.includes("<tools>\n- bash\n\nIn addition to the tools above"));
 }
 
 console.log(`\n[system-prompt] ${passed} passed, ${failed} failed`);

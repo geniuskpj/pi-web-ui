@@ -563,7 +563,7 @@ function systemPromptReader() {
 		} catch { return undefined; }
 	};
 }
-function resolveEffectiveSystemPrompt() {
+function resolveEffectiveSystemPrompt(toolNames) {
 	const needsTrust = projectNeedsTrust(WORKSPACE_DIR);
 	const trusted = !needsTrust || isProjectTrusted(WORKSPACE_DIR, AGENT_DIR);
 	return resolveSystemPrompt({
@@ -572,6 +572,10 @@ function resolveEffectiveSystemPrompt() {
 		trusted,
 		read: systemPromptReader(),
 		docsPath: piDocsPath(),
+		// the allow-list-driven tool line (user decision 2026-12-22): callers pass the ACTUAL
+		// per-session tool names (agent-hub getTools result), so the prompt can never name a
+		// filtered-out tool and survives extension hot-reloads
+		tools: toolNames,
 	});
 }
 /** The pi docs to advertise in the built-in prompt — only when they exist (a deployment
@@ -582,8 +586,8 @@ function piDocsPath() {
 	const readme = path.join(AGENT_DIR, "README.md");
 	return fs.existsSync(readme) ? readme : null;
 }
-function effectiveSystemPrompt() {
-	return resolveEffectiveSystemPrompt().text;
+function effectiveSystemPrompt(toolNames) {
+	return resolveEffectiveSystemPrompt(toolNames).text;
 }
 function systemFileMeta(p, scope, name) {
 	try {
@@ -628,6 +632,12 @@ app.get("/api/pi/system", (c) => {
 			const m = files.find((f) => norm(f.path) === norm(p) && f.exists);
 			return m ? m.content : undefined;
 		},
+		// keep this preview in sync with what sessions actually get: the same allow-listed tool
+		// OBJECTS the hub passes (per-session peer narrowing is the only difference, and this
+		// endpoint is session-agnostic)
+		tools: [...builtinTools, ...extensionTools]
+			.filter((t) => !TOOLS_ALLOW.length || TOOLS_ALLOW.includes(String(t.name).toLowerCase()))
+			.map((t) => ({ name: t.name, description: t.description })),
 		docsPath: (() => {
 			const d = path.join(agentDir, "docs");
 			if (fs.existsSync(d)) return d;
@@ -2457,7 +2467,7 @@ const agentHub = new AgentHub({
 		list: async (id) => await storeOp("versions-list", { id }),
 		get: async (id, vid) => await storeOp("versions-get", { id, vid }),
 	},
-	getSystemPrompt: () => effectiveSystemPrompt(),
+	getSystemPrompt: (toolNames) => effectiveSystemPrompt(toolNames),
 	defaultModelId: piDefaultModelId(),
 	onRuntimeChange: (sessionId, rt) => sendRuntime(sessionId, rt), // runtime deltas → tiny frame to ALL devices, bypasses all caches/throttles (fable5)
 });
