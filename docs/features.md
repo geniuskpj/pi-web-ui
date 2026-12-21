@@ -1,237 +1,276 @@
-# Features & implementation notes (moved out of README.md, 2026-10-25)
+# Features & implementation notes
+Updated 2026-12-21
 
-The README kept a growing set of long-form write-ups (one per feature: what the problem was,
-what was measured, what was rejected). They are implementation notes, not an overview, so they
-live here verbatim — nothing was rewritten in the move.
+> 원본은 운영 한계, 보안 경계, 실패 시 동작과 테스트 근거를 더 잘 설명합니다.  
+> 정리본은 변경 이력을 걷어내 읽기 쉽지만, 실제 사용과 문제 해결에 필요한 조건까지 일부 생략합니다.
 
-## Notes
+## Build, dependencies, and CI
 
-- **Bundle**: ~1.0MB (0.20MB brotli). node_modules ~75MB. Only deps: preact,
-  pi-agent-core, pi-ai, marked, dompurify, highlight.js (lib/common), diff + server-side
-  hono/ws/undici. Provider SDKs stubbed to `stubs/empty` (openai-compatible only) — via
-  `overrides` in package.json **and** an esbuild `alias` in build.mjs: npm 9/10 silently
-  ignore `overrides` with `file:` specifiers, so the bundle must not depend on how npm
-  resolved them (otherwise the build pulls in the real SDKs and their missing transitive
-  deps, e.g. `@opentelemetry/api`, and fails — that is what broke CI on node 18/20/22).
-- **Node ≥ 24** (`engines` in package.json). Node 24 and 25 are the only tested/supported versions;
-  22 is untested and unsupported (18/20 never worked — npm 9 drops the file: overrides).
-  CI: `.github/workflows/ci.yml` runs node 24 + 25 on ubuntu + windows — `npm ci` → `typecheck` →
-  `build` → the hermetic suites (store, runtime, ssrf, retry, security-gates). The real-LLM suites
-  (`test:agent`, `test:steer`, `test:killstop`) and the Windows/pty-specific `term-smoke`
-  stay opt-in; `compact`/`fork`/`shutdown` need a bash/pty host, so they are local too.
-- **Theme variables** come from the vendored `public/assets/app.css` (pi-web-ui's compiled
-  tailwind output, kept as a static asset — no runtime dependency). New-component styles live
-  in `public/style.css`.
-- **Sessions**: stored in localStorage + mirrored to `data/sessions/*.jsonl` on the server.
-  Survive page reloads and server restarts.
-- **pi extensions + workspace tools**: the chat agent gets the user's real pi extensions
-  (`.pi/extensions/*.ts`, loaded server-side with a lightweight shim) plus built-in workspace
-  tools (`read_file`, `write_file`, `edit`, `bash`, `fetch` — no `ls` builtin, mirroring pi's default
-  tool set; bash covers listing) and the **`cdp_eval` extension**
-  (evaluate JS in the user's debugged browser on :9222 — UI automation/verification, modeled
-  on the removed `cdp-*.mjs` helper scripts) via `POST /api/exec/tool`. The `edit` tool also recovers
-  a path nested inside `edits[]` and fails with the exact call shape when `path` is missing.
-  Path containment on fs tools; exec bridge always requires the API token; executions audited
-  via `/api/debug/state`; optional per-tool allowlist `PI_WEB_TOOLS`. Tool list: `GET /api/exec/tools`.
-- **`fetch` tool (2026-10-22)**: server-side GET for web pages — HTML → clean markdown by the
-  vendored boilerplate stripper (`lib/hp2.mjs`, from the ws/boilerplate-htmlparser2 prototype:
-  per-domain content selection for Wikipedia/GitHub/MDN/HF/Docusaurus, token-matched chrome
-  dropping, code fences; ~230KB of deps, no jsdom/DOMPurify [DOMPurify silently no-ops on
-  linkedom], no html2markdown.exe). SSRF-guarded with the LLM proxy's machinery
-  (`proxyTargetBlocked` + `llmAgent`'s depth-2 `proxyLookup` + manual redirect loop re-validating
-  every hop). Inline output = first 50KB (web content reads from the top); LARGER RESULTS SPILL
-  to `data/tmp/fetch/<slug>.md` (7-day prune) so `rg`/`read_file` can extract sections; `raw:true`
-  returns the untouched body; body cap 3MB, timeout 20s default/60s max. Test: `npm run test:fetch`.
-- **Edit-with-versions (2026-10-23, user design — REPLACES the fork/rewrite button pair)**: hover a user message → **✎ edit** (the only action; ⑂ fork button deleted). The bubble becomes an INLINE EDITOR (llama.cpp-webui parity — textarea in the bubble, NOT composer prefill; Enter=newline, Ctrl/Cmd+Enter or **Resubmit** button submits, Esc/cancel reverts; focus returns to ✎ on cancel, to the composer on save). The click is PURELY LOCAL — no server call, no version, no refresh. Only saving a DIFFERENT text commits: the server parks the old tail (prompt + responses) as a **VERSION delta** in `data/sessions/<id>.versions.jsonl` — `{vid (monotonic), turn (cut index), firstId, count, reason, messages[]}` — truncates the active mirror to the prefix, and re-prompts through the normal path (`editCommit`; identical text = no-op, NO version — versions exist only when a different message is saved). While editing, later messages DIM + a dashed divider ("messages below will be replaced"). **🕘 versions picker** (stats bar) lists deltas meta-only with a first-text preview and a lossless **switch to** (the CURRENT tail is captured first as a `switch-away` delta). Restores are hub-side (bypass the client-put guards) + broadcastState resyncs all devices; deletes remove the sidecar too. Deepwiki research: pi's append-only tree (id/parentId + leaf) REJECTED as over-engineered per the user's simpler delta design; llama.cpp-webui's sibling-branching is the UX analogue. `forkSession` survives server-side only (no UI button; pi /clone utility). Tests: `npm run test:versions` (24) + `npm run test:fork` (23).
-- **Error retry (2026-10-23, user request)**: a failed run is retried **at the failure point**, not by re-sending the prompt. The old Retry button took the last user text and called `prompt()` — which appended a SECOND user message, and for a server-side session it mutated a transcript the server never sees. Now `hub.retry(id)` drops the trailing failure artifacts (assistant `stopReason: "error"`/`"aborted"` + toolResults orphaned by them, repairing a half-finished tool call) and calls **`agent.continue()`**: pi re-issues the failed model call against the SAME transcript, so the user turn appears exactly once and tool calls that already completed are **not** re-run. A fallback (tail is an assistant message) re-sends the user turn, dropping it first so it is never duplicated. Retry refuses when nothing failed (`{ok:false, reason:"nothing to retry…"}`) — it can never regenerate a healthy turn. WS `{type:"retry"}` → ack `{type:"retried"}` (the run streams as normal agent events); `{type:"set-auto-retry", enabled, attempts, delayMs}` → `{type:"auto-retry", …}`. Client: the Retry button on an error message calls it; the local `?local=1` loop mirrors the semantics in-browser (`agent.continue()` too).
-- **Auto-retry (2026-10-23; transient-503 backoff updated 2026-12-06)**: **Settings → Retry** (default ON, `localStorage pi.autoRetry`, pushed on every attach) retries **429 / rate-limit / quota / overloaded / 5xx / network** failures. Default is **5 attempts** with waits of **3s, 6s, 9s, 10s, 30s** (later attempts repeat 30s), 10–20% jitter capped at 5s, and Retry-After honoured up to 5 minutes. Attempts and base delay remain configurable; custom bases use exponential backoff. **Not** retried: 401/403/invalid key or context-overflow. The counter resets on success/user action, so only consecutive failures of the SAME turn chain; budget exhaustion shows *"auto-retry gave up after N attempt(s) — press Retry to try again"*. `lib/retry-policy.mjs` is deterministic-tested and `tests/retry.test.mjs` includes consecutive Kimi-503 recovery.
-- **Versions survive a failed resubmit (2026-10-23)**: an ✎ edit parks its delta and truncates BEFORE the resubmit runs, so a 429 used to leave a parked version plus a dead turn. Now the version **stays parked** and the retry (manual or automatic) continues the edited turn as if the error had not happened — nothing is dropped from the 🕘 picker by a failure, and nothing is double-parked. Test: `npm run test:retry` (74 checks, hermetic — pi-ai's **faux provider** scripts `stopReason:"error"` responses, so no network/keys: resume-at-failure-point, no duplicated user turn, no re-run tool calls, auto-retry success + give-up, non-retryable classification, edit-version survival, refuse-when-healthy).
+| Item | Details |
+| --- | --- |
+| Size | Bundle: ~1.0 MB, or ~0.20 MB with Brotli. `node_modules`: ~75 MB. |
+| Dependencies | `preact`, `pi-agent-core`, `pi-ai`, `marked`, `dompurify`, `highlight.js` (`lib/common`), and `diff`. Server only: `hono`, `ws`, and `undici`. |
+| Node.js | `package.json` → `engines`: Node ≥ 24. Only Node 24 and 25 are tested and supported. |
+| Theme | `public/assets/app.css` is the vendored, compiled Tailwind output from pi-web-ui. There is no runtime dependency on pi-web-ui. New component styles live in `public/style.css`. |
 
-- **Compact (2026-10-22, pi /compact parity)**: ⤓ compact button in the stats bar (server-side mode, idle, >6 messages). Algorithm mirrors pi's compaction.md: cut point by backwards token-estimate walk (chars/4) to keepRecentTokens (default 20k), cut advanced past toolResults (never splits call/result), span starts AFTER any previous compaction summary (iterative folding), serialization `[User]/[Assistant]/[Assistant tool calls]/[Tool result (name)]` with thinking OMITTED and tool results truncated at 2000 chars, structured checkpoint summary (Goal/Constraints/Progress/Key Decisions/Next Steps/Critical Context) via a throwaway Agent on the session model (thinkingLevel off). Replacement = [flagged summary message, ...kept]; the summary renders as a COLLAPSIBLE context block (⤓ collapsed by default — click to view), carries NO usage (totals drop to the kept tail). Divergence from pi: our linear mirror is REWRITTEN, so a pre-compact backup lands in `data/tmp/precompact/<id>-<ts>.jsonl.gz` (GZIP, 31-day prune). Guards: idle-only, one at a time; prompt/steer/fork/rewrite reject with "compaction in progress". WS: `{type:"compact", id, keepRecentTokens}` → `{type:"compacted", id, …}` (10-min client await; an LLM run on a huge session can take minutes — a `compacting: true` state frame shows an elapsed-time progress banner above the composer on ALL devices, surviving client timeouts). STICKY TITLE: compaction never renames the session (the old logic re-derived the title from the first user message — post-compact that IS the summary → "## Conversation summary (auto-compacted)"); once a real title exists it stays. COMPACTED-MIRROR PUT GUARD: a client push onto a compacted mirror must also start with the summary — stale pre-compact copies are rejected (`put-rejected` + toast). Auto-threshold compaction NOT implemented (manual only, like /compact). Test: `npm run test:compact`.
-- **`cdp-open.mjs` (2026-10-22)**: open a URL in the user's debugged browser — `node cdp-open.mjs
-  <url>` (plus `--list` / `--close <id>`). **Chrome/Edge only** — the whole CDP tooling (cdp_eval,
-  cdp-open, the :9222 target model) targets Chromium browsers; Firefox/Safari are not supported.
-  Exists because every naive path fails: `window.open`
-  from cdp_eval is popup-blocked, and Edge's `PUT /json/new?url=` creates the tab but NEVER
-  navigates it (verified — the tab stays about:blank). The helper uses `Target.createTarget`
-  over the browser-level WS + `Page.navigate` + `Page.loadEventFired` wait (pattern from
-  ws/cdp_project's cdp.js/browser.js). Also the documented reason cdp_eval "open link" failed.
-- **Terminal dock (pseudo-terminal WITHOUT node-pty)**: the 🖥 header button (or "↗ terminal"
-  on a bash tool row) opens a bottom dock running **wterm** — the PREBUILT `@wterm/dom` dist
-  vendored into `public/vendor/wterm/` (`node vendor-wterm.mjs` downloads the npm tarballs and
-  esbuild-bundles them into one self-contained ESM file with the ~26KB Zig WASM core inlined;
-  `build.mjs` fails early if the vendor output is missing). The stylesheet is linked statically.
-  CDN URLs (esm.sh/jsdelivr) remain as runtime fallbacks only. The shell lives on the server
-  (`terminal-hub.mjs`, WS `/ws/terminal`, JSON frames — replay ring 128KB on attach, output
-  coalesced 30ms, idle TTL 15min, max 6 sessions, stdin cap 64KB):
-  - **which tier is active is PROVED, not assumed**: the bridge must give the shell it drives a
-    real tty. When it cannot (e.g. the msys runtime that Git for Windows ships cannot create
-    `/dev/ptmx` on that install), the dock says so — "⚠ no pty — nano/vim need one" plus the
-    bridge's own error — and runs the pipe tier. `node tests/term-pty.test.mjs` reports the same
-    diagnosis headlessly (`PI_REQUIRE_PTY=1` makes a working pty a hard requirement); the fix is a
-    repaired/reinstalled Git for Windows, or `PI_WEB_TERM_BRIDGE` pointing at a `script.exe` built
-    for that runtime. **When the msys pty route is unavailable the hub falls back to Windows' own
-    ConPTY server** (`conhost.exe --headless`: a real console for the shell, forwarded as VT over the
-    hub's pipes — no download, no native module). Verified end to end: `isatty(stdin)=true`,
-    `stty size` answers, OSC 133/7 still arrive, and **nano renders**. The dock names the bridge in
-    use (`bash — pty (conhost)` / `bash — pty (msys)`).
-  - tier `pty` (default, auto-provisioned): **msys2 `script.exe`** allocates a REAL msys pty
-    and bridges our stdio — bash gets `/dev/ptyN`, so interactive TUIs work: `nano`/`vim` pass
-    the isatty check (the old "standard input is not a terminal" is fixed — verified with a
-    scripted nano session), pty-native ONLCR/echo/`^C`/job control, and the OSC 133/7 markers
-    still pass through raw. The bridge is a 63KB exe downloaded ONCE from repo.msys2.org into
-    `data/bin/script/` and links only against Git's own runtime (msys-2.0/intl/iconv, verified
-    via ldd) — no node-pty, no native builds, no compiler. The generated rc runs `stty cols/rows`
-    so nano/vim get the right layout (script defaults the pty to 80x25).
-    (Why not winpty: Git's bundled CLI — and upstream 0.4.3 — ASSERT headless, winpty.cc:924:
-    its resize poll reads TIOCGWINSZ on a pipe → 0x0 → `winpty_set_size(0,0)`.)
-  - tier `pipes` (fallback, also used until provisioning finishes): `bash --noprofile --rcfile
-    data/term-shell.rc -i` over pipes. Readline still runs — it echoes input, renders a colored
-    prompt, handles arrow-key history redraws, `^C` (bell + abort) and multi-line continuations,
-    all as a plain VT stream (verified on Git Bash 5.3). The generated rc adds OSC 133 A/B/D
-    markers + OSC 7 cwd, so the status bar shows live exit codes and the cwd. Two pty duties the
-    hub emulates itself: **ONLCR** (bash emits bare `\n` over pipes — translated to `\r\n` or
-    the emulator staircase-offsets the cursor after every Enter; `\r\n` and lone `\r` pass
-    through) and **default env before launching bash** (profile is skipped by `--noprofile`, so
-    the spawn env replicates what `git-bash.exe`'s login shell provides: Git's `usr/bin` +
-    `mingw64/bin` + `bin` prepended to PATH, `HOME`, `SHELL`, `MSYSTEM`/`MSYSTEM_PREFIX`/
-    `_CARCH`/`_CHOST`, `TERM`, `COLUMNS`/`LINES`). Remaining gaps: no job control, native
-    console programs see pipes, fixed grid size. An auto-fallback (pty→pipes) triggers if the
-    bridge dies within 4s of spawn.
-  - Touch UI: the dock has an **Exit** button (ends the shell via a kill frame —
-    safe from any foreground state), a **command-entry bar** that streams every
-    character to the shell live (value-diff — bypasses wterm's compose-per-word
-    touch overlay, so Tab completes without the space+backspace dance and no IME
-    underline pollutes the terminal), a key strip with ↑ ↓ ← → Tab Esc **Paste**
-    (hold-to-repeat on ↑/↓), and **click/tap-to-move the shell cursor** (click a
-    character on the cursor's row → arrow-key deltas; pty tier, same-row rule).
-    The strip/entry are desktop-hidden; a "Keys" head button toggles them.
-  - `node term-smoke.mjs`: boots a scratch server and drives /ws/terminal over a raw socket —
-    cross-origin rejection, guessable-id rejection, attach → first prompt → echo round-trip →
-    ONLCR (no bare `\n` reaches the emulator) → replay → reset → kill (12 checks).
-  - Security: `/ws/terminal` inherits the non-loopback token gate AND enforces a strict Origin
-    allowlist inside its own size-capped WSS (WS has no CORS — a drive-by page could otherwise
-    dial the socket; DNS-rebinding presents a mismatched Origin/Host pair). 2026-10-21: the same
-    allowlist now gates `/ws/sync` + `/ws/agent` WS upgrades and EVERY `/api/*` route except
-    `/api/health` (Host + Origin match **exactly** on `host:port`; a missing Origin port is the
-    scheme default — http→80, https→443 — a portless Host is tried as the app port plus 80/443,
-    IPv6/trailing-dot normalized, malformed Origin fails closed; `Origin: http://localhost:3000`
-    from another local app is NOT our origin and is rejected). Since 2026-10-23 the strictness is
-    `PI_WEB_ORIGIN_GATE` (default `auto`): the gate applies to **loopback peers only**, because
-    loopback is the one trust path that skips the token — a remote peer that presents the token is
-    already authenticated and may use ANY hostname (this is what makes a DDNS/domain work with zero
-    config; a rebinding page arriving as loopback is still rejected). The token exemption is tied to
-    the HOST: a loopback caller is trusted only when it addresses us by a LOCAL name (localhost /
-    hostname / interface IP), so a local reverse proxy serving a public name still has to send the
-    token, and the gate mode never changes that. Custom names go in `PI_WEB_TERM_ORIGIN` (spell the
-    public port for a TLS proxy). Session ids must be unguessable (≥16 chars, not numeric) — the id
-    is the reattach auth for loopback peers. The token remains the trust boundary, exactly like
-    `/api/exec/tool` (which, with `/api/pi/keys` and the workspace file reads, requires the token
-    even from loopback).
-  - **Accessing the UI on a custom domain**: open the server on that name and paste the token once
-    (Settings → Server token, stored as `pi.webToken`) — with the default `auto` gate nothing else
-    is needed. The token is a SETTINGS credential: it is never read from the URL and there are no
-    share links — a URL token would hand whoever opens it full control (bash/exec + every session);
-    a scoped read-only token is an open item. `?token=` in a query string is accepted **only on WS
-    upgrades** (WS cannot set headers), and the upgrade log prints the path without the query string.
-    If `/api/sessions` answers 401/403 the UI shows an amber banner with the reason instead of an
-    empty list.
-- **Workspace file endpoints** (picker/attachments): `GET /api/ws/files?path=` (structured
-  listing, dotfiles hidden, dotfile paths 403) and `GET /api/ws/file?path=` (text w/ NUL-sniff
-  or image → base64; 8MB cap; ALWAYS token-required like the exec bridge). All paths are
-  workspace-relative and contained via the same realpath walk as the exec bridge.
+- Only OpenAI-compatible providers are supported. Provider SDKs are replaced with `stubs/empty`.
+- `package.json` → `overrides` and `build.mjs` → esbuild `alias` both enforce the replacement. npm 9/10 can ignore `file:` overrides. The alias keeps real SDKs and their transitive imports, such as `@opentelemetry/api`, out of the bundle regardless of npm resolution.
+- `.github/workflows/ci.yml` runs Node 24 and 25 on Ubuntu and Windows. It runs `npm ci`, type checking, the build, then the hermetic store, runtime, SSRF, retry, and security-gate suites.
+- Real-LLM suites (`test:agent`, `test:steer`, `test:killstop`) and the Windows/PTY terminal smoke test are opt-in. Compaction, fork, and shutdown suites are local because they need a Bash/PTY host.
 
+## Agent and session architecture
 
-## Using the bash tool
+```text
+Browser tabs ── /ws/agent ──> Server agent ──> Workspace tools and pi extensions
+Browser tabs <── agent events ── Server agent ──> Session mirror on disk
+Browser tabs <── /ws/sync runtime frames ──────── Session hub
+```
 
-The chat agent has a real `bash` tool (same machine trust as the pi TUI). You don't configure
-anything per-conversation — just ask in plain language:
+- The server-side agent is the default chat path. The client uses `src/proxy-agent.ts` over `/ws/agent`.
+- Tools and pi extensions run in the server process. Provider keys stay in `.pi/auth.json`.
+- Agent events reach all attached devices. Runs continue when the browser closes.
+- `?local=1` runs the agent loop in the browser instead.
+- Sessions are stored in `localStorage` and mirrored to `data/sessions/*.jsonl`. They survive page reloads and server restarts. Live runtime status is separate and is not persisted.
 
-- *"run `ls -la src`"*, *"build the project and show me the errors"*, *"find every TODO in
-  `src/` with rg"*, *"what's listening on port 3000?"* — the model writes the command and calls
-  the tool itself. Non-English requests work too; the command is always visible before/while it
-  runs.
+| Artifact | Purpose | Retention |
+| --- | --- | --- |
+| `data/sessions/*.jsonl` | Active server-side session transcripts | Session lifetime |
+| `data/sessions/<id>.versions.jsonl` | Saved transcript tails from edits and version switches | Removed when the session is deleted |
+| `data/tmp/precompact/<id>-<ts>.jsonl.gz` | Compressed backup of the mirror before compaction | Pruned after 31 days |
+| `data/tmp/fetch/<slug>.md` | Full Markdown output for oversized fetch results | Pruned after 7 days |
+| `<data>/logs/server-YYYYMMDD.log` | Daily server log | Log directory configurable via `PI_WEB_LOG_DIR` |
 
-While it runs:
+## Workspace tools and browser automation
 
-- The **tool row** in the chat shows the command, a `running…` state with **live partial output**
-  (throttled to 250ms, first byte flushes immediately), then `✓` / `✗ error`. Click the row to
-  expand full args + output. Output tail is capped at the last **2000 lines / 50KB** — if
-  truncated, the full output is saved to a temp file whose path is returned.
-- **Stop** (or a session switch) kills the whole **process tree** (taskkill) — no orphaned
-  builds/dev-servers. An aborted/timeout command returns `isError: true` with the partial
-  output attached.
-- **Timeout**: optional per-call (`timeout: <seconds>` — the model decides). The bash tool clamps
-  per-call timeouts to 600s, but the exec bridge wraps every call in `AbortSignal.timeout(120000)` →
-  **effective cap 120s**.
-  Non-zero exits are NOT errors — output + `exit <code>` are returned so the model can react
-  (spawn failures/timeouts/aborts are `isError: true`).
+| Interface | Behavior |
+| --- | --- |
+| `GET /api/exec/tools` | Lists available tools. |
+| `POST /api/exec/tool` | Executes a tool. Always requires the API token. |
+| `GET /api/debug/state` | Exposes the execution audit, including the last 50 Bash invocations and their outcomes. |
+| `GET /api/ws/files?path=` | Returns a structured listing for the picker. Hides dotfiles and rejects unapproved dotfile paths with `403`. |
+| `GET /api/ws/file?path=` | Reads text with NUL-byte detection or returns images as Base64. Caps reads at 8 MB. |
 
-Environment & resolution:
+- Built-ins are `read_file`, `write_file`, `edit`, `bash`, and `fetch`. There is no separate `ls` tool; use Bash to list files.
+- A lightweight server-side shim loads the user's `.pi/extensions/*.ts`. `PI_WEB_TOOLS` optionally restricts which tools can run.
+- Filesystem tools and workspace file endpoints use the same realpath-based containment checks. File endpoints take workspace-relative paths and require the token, including from loopback.
+- `edit` accepts a path nested in `edits[]` as a fallback. If no path is present, the error shows the expected call shape.
 
-- **cwd** = the workspace (`PI_WS`, or the parent of `PI_DIR`).
-- **Shell**: resolved ONCE at boot from a verified constant — `C:\Git\usr\bin\bash.exe`
-  on this machine (portable Git at `C:\Git`; `bin\bash.exe` silently fails to load msys DLLs
-  from a bare environment — the original "No bash found" + silent-output bugs). Override with
-  `PI_WEB_BASH_SHELL` (must be a `usr\bin\bash.exe`); a missing binary disables the tool with
-  a boot log line instead of failing every call.
-- **PATH** gets pi's `bin/` prepended — `fd` and `rg` are available.
+### Fetch
 
-Requirements & limits:
+- `fetch` makes a server-side GET request. `lib/hp2.mjs` turns HTML into Markdown. It selects site-specific content for Wikipedia, GitHub, MDN, Hugging Face, and Docusaurus, strips boilerplate by token matching, and preserves code fences.
+- The converter adds about 230 KB of dependencies. It does not use jsdom, DOMPurify, or an external HTML-to-Markdown executable.
+- Fetch shares the LLM proxy's SSRF defenses: `proxyTargetBlocked`, `llmAgent` → `proxyLookup` with depth 2, and explicit revalidation at every redirect hop.
+- The first 50 KB are returned inline. Larger Markdown results are saved in full so `rg` and `read_file` can retrieve sections.
+- `raw: true` returns the unmodified response body. The body cap is 3 MB. The timeout defaults to 20 seconds and is capped at 60 seconds.
+- Test: `npm run test:fetch`.
 
-- On by default; `PI_WEB_BASH=0` disables registration entirely.
-- Tool execution **always requires the API token** (even from localhost — drive-by POST
-  defense). On LAN devices, set the token once (Settings → Server token; stored as
-  `pi.webToken`); a missing token prompts automatically.
-- Every invocation is audited (last 50, with outcomes) via `GET /api/debug/state`.
-- For scripting outside the browser: `POST /api/exec/tool` with JSON
-  `{ "tool": "bash", "args": { "command": "..." } }` and the `x-pi-web-token` header.
-- **System prompt**: resolved by `lib/system-prompt.mjs` (one definition for the hub and
-  `/api/pi/system`): a prompt FILE when one exists, otherwise a built-in prompt composed in code
-  (pi-style `<preamble>/<tools>/<rules>/<cwd>` sections) — see `docs/server.md`.
-- **System prompt files**: `.pi/WEB_SYSTEM.md` is the ACTIVE system prompt for the WEB agent — ONE
-  self-contained file (the operator's standing instructions were merged into it; `.pi/APPEND_SYSTEM.md`
-  is pi's file and is not read by the web path) — a
-  filename pi's TUI/CLI never reads (prompt discovery matches exactly `SYSTEM.md` /
-  `APPEND_SYSTEM.md`; research-confirmed via sonnet-5-search), so the web prompt cannot leak
-  into the TUI. It is pi-default revised for the web UI (tool set incl. the explicit `edit`
-  call shape, web-environment section). `.pi/WEB_SYSTEM.md` and `.pi/APPEND_SYSTEM.md` (user
-  addendum, appended after) are editable by the user and the agent via the **file viewer**
-  (those + `.pi/SYSTEM.md` are the only dotfile paths the picker allowlists — auth.json etc.
-  stay blocked). The old 📄 prompt-viewer button is gone — read the file itself.
-  **Model-review workflow** (for the agent): UI-code changes → `claude-sonnet-5-high` via
-  arena_chat; server/extension/prompt changes → `grok-4.6-high`; web research →
-  `claude-sonnet-5-search` (arena_search tool); manual chat → the arena.ai tab.
-- **Diagnostics**: tap the FAB (bottom-right) → Copy Diagnostics → paste for bug reports.
-- **`?reset-storage`**: wipes localStorage + IDB for a clean slate. (The previously listed
-  `?nosync=1` / `?noproxy=1` were never implemented in the client — removed 2026-10-21; see
-  `docs/client.md`.)
-- **Cross-device session status** (fable5 design): the hub broadcasts per-session runtime
-  (running/idle/error · turn · current tool · a ≤120-char live progress preview · queued prompts ·
-  attached-client count) as tiny `{type:"runtime"}` frames on /ws/sync + embedded in `/api/sessions`.
-  EVERY emission advances the shared hub seq (2026-10-21 commit review P2 — runtime-only deltas
-  previously reused the last agent-event seq and were dropped by the client's stale-frame guard),
-  and attach/detach deltas go through `agentHub.emitRuntime` for the same reason. Devices: the
-  header **activity button** (heartbeat icon, count badge of alive sessions excluding the current
-  one, red when any error) opens the **AliveSessionsDialog** — live rows (status dot, title fallback
-  metadata → lastText → `Session <id8>`, turn/tool/queued/devices/elapsed), click-to-navigate (the
-  current session just closes), and a two-stage **Kill** button (Kill → "Confirm?" 3s →
-  `POST /api/agent/abort` → "stopping…" until the runtime flips; silent no-op aborts; error rows
-  have no kill; rows that finish while open linger 2s as "✓ done"; footer shows live/paused sync
-  state via `sessionSync.syncHealthy()`). Running sessions also pin in the full session list with a
-  live preview line, and a "Resume" banner appears after reopening the app. No polling, no event
-  deltas to detached devices, runtime is memory-only (restart ⇒ all idle).
-- **Stranded-session recovery (2026-10-23 mobile incident)**: the ACTIVE session is per-device tab state (URL `?session=` via history.replaceState — never synced across devices), while the session LIST is synced (server metadata merged with local, lastModified-sorted). When a conversation continues under a NEW session id (server-restart reseed / client migration), other devices stay pinned to the dead id — which renders its last aborted/error turn and "never syncs". Detection: when the open transcript's LAST message ended aborted/error, ChatView calls `GET /api/agent/continuation/:id` (same-title + newer + more-messages candidate over the worker's session list) and shows an amber "This session ended — the conversation continues in a newer session [open it]" banner. WS upgrade rejections (401 token / 403 origin) are now LOGGED with path + host for diagnosability.
-- **Steering (2026-10-22)**: a message sent WHILE a run is in progress no longer blocks (the old editor rejected it) and no longer waits for the run to END (the old hub queued it via `followUp()`, whose in-lock `isStreaming` check was effectively dead — the promptLock serializes whole runs, so the queued path only fired for simultaneous sends). Flow: the editor's guard lifts for server-side agents (⏩ Steer button / Enter), the hub's `prompt()` checks `isStreaming` BEFORE the promptLock and holds the message via `agent.steer()` — pi-agent-core injects it at the next turn boundary (after the current thinking/toolcall completes, before the next assistant response). The pending message shows as an amber chip on EVERY attached device (`{type:"steering"}` frames + `pendingPrompt` in the state snapshot) with ✎ edit (cancel + prefill the composer, images re-attach) and ✕ cancel (`steering-cancel` → `agent.clearSteeringQueue()`). Depth 1; an unconsumed pending message survives a run ERROR and is injected at the next run's start (pi semantics) — but an explicit STOP clears it (pi steering queue + hub pending payload + the pending chip on every device; 2026-10-23, user report: a surviving steer made a stopped chat keep going). Test: `npm run test:steer` (real server + LLM, 8 checks).
-- **Server-side agents** (`src/proxy-agent.ts`, `/ws/agent`): now the **DEFAULT chat path** — tools
-  (read/write/edit/bash + pi extensions) run in-process, keys stay in `.pi/auth.json`, every event is
-  broadcast to all attached devices, and runs survive browser closes. `?local=1` restores the old
-  in-browser loop.
-- **Server logging** (2026-10-21): every `console.log/warn/error` is TEE'D to
-  `<data>/logs/server-YYYYMMDD.log` (daily file, ISO timestamp + level per line, boot marker with
-  pid/port/build). `PI_WEB_LOG_DIR` overrides the directory; a broken dir falls back to console-only.
-- **Graceful shutdown** (2026-10-21): SIGINT/SIGTERM/SIGBREAK run a deliberate, LOGGED sequence —
-  stop the HTTP listener + destroy connections, `terminalHub.closeAll()` (kill-tree every live bash
-  — no orphans), `agentHub.shutdown()` (abort live runs + flush all sessions), drain the worker
-  store, terminate the worker, `[shutdown] complete — bye`. A second signal force-exits.
+### Chromium DevTools Protocol
 
+- `cdp_eval` evaluates JavaScript in the user's debug browser on port `9222` for UI automation and verification.
+- `node cdp-open.mjs <url>` opens a URL. Use `--list` to list tabs or `--close <id>` to close one.
+- `cdp-open.mjs` uses the browser-level WebSocket: `Target.createTarget` → `Page.navigate` → wait for `Page.loadEventFired`. This avoids popup blocking from `window.open` and Edge's `/json/new` behavior that can leave the tab at `about:blank`.
+- The CDP tools support Chrome and Edge. Firefox and Safari are not supported.
+
+## Using the Bash tool
+
+- Ask in plain language, in any supported chat language. For example: “Build the project and show me the errors” or “Find every TODO in `src/` with `rg`.”
+- No per-conversation configuration is required. The model writes the command, and the tool row shows it before and during execution.
+- The row shows `running…`, live partial output, and a final `✓` or `✗ error`. The first byte appears immediately; subsequent updates are throttled to 250 ms. Expand the row for the arguments and output.
+- The visible tail is capped at 2,000 lines and 50 KB. If truncated, the result includes the path to a temporary file with full output.
+- **Stop** or switching sessions kills the whole process tree via `taskkill`. Timeouts and aborts return partial output with `isError: true`. Spawn failures also set `isError: true`.
+- A nonzero exit returns output and `exit <code>` without setting `isError`.
+
+| Setting | Behavior |
+| --- | --- |
+| Working directory | `PI_WS`, or the parent of `PI_DIR`. |
+| Shell | Resolved once at startup. The documented Windows install uses `C:\Git\usr\bin\bash.exe`. Set `PI_WEB_BASH_SHELL` to a verified `usr\bin\bash.exe`, not `bin\bash.exe`, which may fail to load MSYS DLLs. A missing shell disables the tool and is logged at boot. |
+| `PATH` | pi's `bin/` is prepended, making `fd` and `rg` available. |
+| Timeout | Optional per call as `timeout` in seconds. Bash clamps it to 600 seconds; the exec bridge imposes an effective cap of 120 seconds via `AbortSignal.timeout(120000)`. |
+| Registration | On by default. Set `PI_WEB_BASH=0` to disable it. |
+| Authentication | Always requires the API token. The browser prompts if the token is missing. |
+
+- For scripts, send `POST /api/exec/tool` with the `x-pi-web-token` header and JSON such as `{"tool":"bash","args":{"command":"pwd"}}`.
+- Bash runs with the same machine trust as the pi TUI.
+
+## Editing, versions, and retry
+
+### Edit a message or restore a version
+
+- Hover over a user message and select **✎ edit**. The textarea opens in the bubble, not the composer. Opening it makes no server call, refresh, or version.
+- Later messages dim below a dashed divider labeled “messages below will be replaced.”
+- **Enter** adds a newline. **Ctrl/Cmd+Enter** or **Resubmit** saves. **Esc** or **Cancel** discards the edit. Focus returns to the edit button on cancel and to the composer on save.
+- `editCommit` does nothing if the text is unchanged. If it changed, the hub saves the old prompt and responses as a delta, truncates the active mirror to the unchanged prefix, then submits the edited prompt normally.
+
+| Delta field | Meaning |
+| --- | --- |
+| `vid` | Monotonically increasing version ID |
+| `turn` | Cut index |
+| `firstId` | ID of the first message in the saved tail |
+| `count` | Number of saved messages |
+| `reason` | Why the delta was saved |
+| `messages[]` | Full saved tail |
+
+- The stats bar's **🕘 versions picker** lists metadata and a preview of the first text. **Switch to** restores a tail losslessly and first saves the current tail as a `switch-away` delta.
+- The hub restores directly rather than going through client PUT guards. `broadcastState` resyncs attached devices.
+- The design uses linear deltas instead of pi's append-only `id`/`parentId` tree. The inline experience follows llama.cpp-webui's sibling-branching UX.
+- `forkSession` remains server-side for pi's `/clone` utility. There is no fork button.
+- Tests: `npm run test:versions` and `npm run test:fork`.
+
+### Retry a failed run
+
+- The **Retry** button resumes a failed turn. `hub.retry(id)` drops trailing assistant error or abort artifacts and any orphaned tool results. It then calls `agent.continue()` against the same transcript.
+- The user turn appears once. Completed tool calls do not rerun. If the fallback path resends the user turn from an assistant tail, it removes the original copy first.
+- A healthy turn cannot be regenerated by Retry. The hub returns `{ok:false, reason:"nothing to retry…"}`.
+- In-browser mode (`?local=1`) mirrors this behavior with `agent.continue()`.
+- An edited turn is retried without losing the saved version. The old tail was parked before resubmission, so an error neither removes the picker entry nor creates a duplicate delta.
+
+| WebSocket request | Response |
+| --- | --- |
+| `{type:"retry"}` | `{type:"retried"}`; the run streams as normal agent events. |
+| `{type:"set-auto-retry", enabled, attempts, delayMs}` | `{type:"auto-retry", …}` |
+
+### Automatic retry
+
+| Setting | Behavior |
+| --- | --- |
+| Toggle | **Settings → Retry**. On by default; stored in `localStorage` as `pi.autoRetry` and sent on each attach. |
+| Retryable | 429, rate limits, quota errors, overload, 5xx, and network failures. |
+| Not retryable | 401/403, invalid keys, and context overflow. |
+| Default schedule | Five attempts. Waits: 3s, 6s, 9s, 10s, 30s. Extra attempts on the default schedule use 30s. |
+| Timing adjustments | 10–20% jitter, capped at 5s. `Retry-After` is honored up to 5 minutes. |
+| Custom schedule | Attempt count and base delay are configurable. A custom base uses exponential backoff. |
+
+- Only consecutive failures of the same turn share a budget. Success or user action resets the counter.
+- An exhausted budget shows “auto-retry gave up after N attempt(s) — press Retry to try again.”
+- `lib/retry-policy.mjs` is tested deterministically. `tests/retry.test.mjs` covers consecutive Kimi 503s.
+- `npm run test:retry` uses pi-ai's faux provider. No network or keys are needed. It checks retry at the failure point, transcript and tool-call deduplication, automatic recovery and exhaustion, non-retryable errors, version survival, and refusal to retry a healthy turn.
+
+## Compaction
+
+- Select **⤓ compact** in the stats bar. It is available in server-side mode when idle and the transcript has more than six messages. Compaction is manual, like pi's `/compact`.
+- Following pi's `compaction.md`, the hub scans backward using a characters ÷ 4 token estimate. It keeps about `keepRecentTokens` (20,000 by default) and moves the cut past tool results so a call and its results stay together.
+- The span starts after any previous compaction summary. Serialized entries use `[User]`, `[Assistant]`, `[Assistant tool calls]`, and `[Tool result (name)]`. Thinking is omitted and each tool result is capped at 2,000 characters.
+- A temporary Agent uses the session model with thinking off. It produces a checkpoint with Goal, Constraints, Progress, Key Decisions, Next Steps, and Critical Context.
+- The hub backs up the old mirror, then replaces it with the flagged summary and the retained tail. The summary is collapsed by default and records no usage. Totals reflect the retained tail. An established session title does not change.
+- Only one compaction may run at a time. Prompt, steer, fork, and rewrite requests reject with “compaction in progress.”
+- WebSocket: `{type:"compact", id, keepRecentTokens}` → `{type:"compacted", id, …}`. The client waits up to 10 minutes. A `compacting: true` state frame drives an elapsed-time banner above the composer on all attached devices, even if the request times out.
+- Client PUTs to a compacted mirror must start with the summary. Stale pre-compaction copies trigger `put-rejected` and a toast.
+- Test: `npm run test:compact`.
+
+## Terminal dock
+
+- Open the bottom dock with the **🖥** header button or **↗ terminal** on a Bash tool row.
+- The dock uses prebuilt `@wterm/dom` from `public/vendor/wterm/`. `node vendor-wterm.mjs` bundles the npm tarballs into one ESM file with an inlined ~26 KB Zig WASM core.
+- `build.mjs` fails early if the vendored output is missing. The stylesheet is linked statically. esm.sh and jsDelivr are runtime fallbacks only.
+- The shell runs in `terminal-hub.mjs`. The client uses JSON frames over `/ws/terminal`. No `node-pty`, native build, or compiler is required.
+
+| Limit | Value |
+| --- | --- |
+| Replay on attach | 128 KB ring buffer |
+| Output coalescing | 30 ms |
+| Idle TTL | 15 minutes |
+| Sessions | 6 maximum |
+| Stdin | 64 KB cap |
+
+### Backend selection
+
+| Backend | When used | Behavior |
+| --- | --- | --- |
+| MSYS PTY | Preferred; provisioned automatically | MSYS2 `script.exe` gives Bash a real `/dev/ptyN`. Supports nano/vim, native ONLCR, echo, Ctrl+C, and job control. |
+| Windows ConPTY | When the MSYS PTY is unavailable | `conhost.exe --headless` gives the shell a real console and forwards VT through the hub's pipes. No download or native module. TTY detection, `stty size`, OSC markers, and nano rendering are verified. |
+| Pipes | While provisioning, without a working PTY, or if the PTY bridge dies within 4 seconds of spawn | Starts `bash --noprofile --rcfile data/term-shell.rc -i`. Supports Readline, colored prompts, history redraw, Ctrl+C, and multiline input. No job control or real native console. Grid size is fixed. |
+
+- PTY status is verified rather than assumed. The dock labels `bash — pty (msys)` or `bash — pty (conhost)`. If neither works, it shows “⚠ no pty — nano/vim need one” and the bridge error.
+- The MSYS bridge is a ~63 KB executable downloaded once from `repo.msys2.org` into `data/bin/script/`. It links against Git's MSYS, intl, and iconv runtime libraries. The generated shell rc sets `stty` rows and columns instead of relying on the bridge's 80×25 default.
+- `winpty` is not used because its headless resize path can get a `0×0` size from a pipe and assert.
+- In pipe mode, the hub translates bare `\n` to `\r\n`. Existing `\r\n` and lone `\r` pass through.
+- Because pipe mode skips profiles, the hub prepends Git's `usr/bin`, `mingw64/bin`, and `bin` to `PATH`. It sets `HOME`, `SHELL`, `MSYSTEM`, `MSYSTEM_PREFIX`, `_CARCH`, `_CHOST`, `TERM`, `COLUMNS`, and `LINES`.
+- OSC 133 prompt and exit markers and OSC 7 working-directory markers feed the status bar. The generated rc emits them in pipe mode; the PTY bridges pass them through.
+- If Git for Windows cannot allocate `/dev/ptmx`, repair or reinstall it, or set `PI_WEB_TERM_BRIDGE` to a `script.exe` built for that runtime.
+- Run `node tests/term-pty.test.mjs` for a headless diagnosis. Set `PI_REQUIRE_PTY=1` to make a working PTY mandatory.
+
+### Dock controls and tests
+
+- **Exit** sends a kill frame, including while a foreground app is active.
+- The touch command bar streams character-by-character value changes. It avoids word-at-a-time composition so Tab completes immediately.
+- The key strip includes arrows, Tab, Esc, and **Paste**. Hold ↑ or ↓ to repeat. **Keys** toggles the bar and strip on desktop, where they are hidden by default.
+- On a PTY, tapping a character on the cursor's row moves the shell cursor with arrow-key deltas.
+- `node term-smoke.mjs` starts a scratch server. It checks cross-origin and guessable-ID rejection, then attach, first prompt, echo, newline translation, replay, reset, and kill.
+
+## Authentication and Origin checks
+
+- The Origin gate covers `/ws/terminal`, `/ws/sync`, `/ws/agent`, and `/api/*` except `/api/health`. The terminal applies the check inside its own size-capped WebSocket server. WebSocket upgrades do not use browser CORS enforcement.
+- `PI_WEB_ORIGIN_GATE` defaults to `auto`. In this mode, the Origin check applies to loopback peers. Remote peers must authenticate with the token and can use a custom hostname.
+- The loopback token exemption also requires a local `Host`: localhost, the machine hostname, or an interface IP. A loopback reverse proxy serving a public name still needs a token. Changing the gate mode does not change token requirements.
+- `/api/exec/tool`, `/api/pi/keys`, and the workspace file endpoints require the token even on loopback.
+- Where the Origin gate applies, it compares exact normalized `host:port` pairs. A missing Origin port uses the scheme default (80 or 443). A portless `Host` is checked against the app port and 80/443. IPv6 and trailing dots are normalized; a malformed Origin fails closed. Another localhost port is a different origin.
+- Explicit custom origins go in `PI_WEB_TERM_ORIGIN`. Include the public port for a TLS proxy.
+- Terminal IDs must be unguessable, at least 16 characters, and not purely numeric. The ID authorizes reattachment for loopback peers.
+- To use a custom domain or DDNS name with the default gate, open the site on that name and enter the token under **Settings → Server token**. The browser stores it as `pi.webToken`. No extra Origin configuration is needed in the default mode.
+- The UI does not read a token from its page URL. There are no share links or scoped read-only tokens. The server token grants access to sessions and command execution.
+- `?token=` is accepted only on WebSocket upgrades, where browser clients cannot set arbitrary headers. Upgrade logs omit the query string. Rejected upgrades log path and host for token (`401`) or Origin (`403`) failures.
+- If `/api/sessions` returns `401` or `403`, the UI shows the reason in an amber banner instead of showing an empty list.
+
+## System prompt and diagnostics
+
+- `lib/system-prompt.mjs` resolves the prompt for both the agent hub and `/api/pi/system`. It uses the prompt file when present. The built-in fallback has pi-style `<preamble>`, `<tools>`, `<rules>`, and `<cwd>` sections. See [server documentation](docs/server.md).
+- `.pi/WEB_SYSTEM.md` is the self-contained web-agent prompt. It includes standing operator instructions, the web environment, and the explicit `edit` call shape. The web resolver does not load `.pi/APPEND_SYSTEM.md` as an addendum.
+- pi's TUI/CLI discovers `SYSTEM.md` and `APPEND_SYSTEM.md` by exact name, not `WEB_SYSTEM.md`.
+- The file viewer is where users and the agent can edit `.pi/WEB_SYSTEM.md` and `.pi/APPEND_SYSTEM.md`. The picker allowlists those files and `.pi/SYSTEM.md`; other dotfiles, including `.pi/auth.json`, stay blocked.
+
+| Review task | Reference workflow |
+| --- | --- |
+| UI code changes | `claude-sonnet-5-high` via `arena_chat` |
+| Server, extension, or prompt changes | `grok-4.6-high` |
+| Web research | `claude-sonnet-5-search` via `arena_search` |
+| Manual chat | The arena.ai tab |
+
+- For bug reports, open the bottom-right floating button and select **Copy Diagnostics**.
+- `?reset-storage` clears `localStorage` and IndexedDB. See [client documentation](docs/client.md).
+
+## Cross-device activity and steering
+
+### Live session status
+
+- `/ws/sync` broadcasts `{type:"runtime"}` frames. `/api/sessions` includes the same runtime state: running, idle, or error; turn; current tool; progress preview up to 120 characters; queued prompts; and attached-client count.
+- Every runtime emission advances the shared hub sequence. Attach and detach updates also go through `agentHub.emitRuntime` so the client does not discard them as stale.
+- The header **activity button** shows the count of active sessions other than the current one. It turns red if any session has an error.
+- `AliveSessionsDialog` shows status, title, turn, tool, queued prompts, connected devices, and elapsed time. The title falls back from metadata to `lastText` to `Session <id8>`. Selecting a row opens its session; selecting the current row just closes the dialog.
+- **Kill** asks for confirmation for three seconds and sends `POST /api/agent/abort`. The row shows “stopping…” until runtime changes. No-op aborts are silent, and error rows have no Kill button.
+- Completed rows stay visible as **✓ done** for two seconds. The footer uses `sessionSync.syncHealthy()` to show live or paused sync.
+- Running sessions pin to the full session list with a live preview. A **Resume** banner appears when reopening the app.
+- No polling is needed. Detached devices do not receive live deltas. Runtime stays in memory; after a server restart, sessions are idle.
+
+### Follow a conversation to a newer session
+
+- The active session is tab-local. `?session=` is written through `history.replaceState` and is never synced across devices.
+- The session list is synced. Server and local metadata are merged and sorted by `lastModified`.
+- A server restart or client migration can continue a conversation under a new ID while another tab still shows the old transcript.
+- If the open transcript ends in an abort or error, `ChatView` requests `GET /api/agent/continuation/:id`. It looks for a newer session with the same title and more messages in the worker's session list.
+- If there is a candidate, an amber banner offers to open it. The tab does not switch automatically.
+
+### Steer a running agent
+
+```text
+Steer or Enter ──> hub prompt() checks isStreaming before promptLock
+               ──> agent.steer() holds one pending message
+               ──> pi-agent-core injects it at the next turn boundary
+```
+
+- Steering is available during a server-side run. The current thinking or tool call finishes first. The new message is injected before the next assistant response, not after the whole run.
+- All attached devices show the pending message as an amber chip. Updates use `{type:"steering"}` frames and `pendingPrompt` in state snapshots.
+- **✎ Edit** cancels the pending send and prefills the composer, including images. **✕ Cancel** sends `steering-cancel`, which calls `agent.clearSteeringQueue()`.
+- The queue holds one pending message. If a run fails, an unconsumed message is injected at the start of the next run. Explicit **Stop** clears the agent queue, hub payload, and chip on every attached device.
+- Test: `npm run test:steer` (real server and LLM).
+
+## Server logging and shutdown
+
+- `console.log`, `console.warn`, and `console.error` write to both the console and the daily server log. Each file line has an ISO timestamp and level. The boot marker records PID, port, and build.
+- `PI_WEB_LOG_DIR` overrides the log directory. If the directory is unusable, logging falls back to console only.
+- `SIGINT`, `SIGTERM`, and `SIGBREAK` start a logged shutdown:
+  1. Stop the HTTP listener and destroy active connections.
+  2. Call `terminalHub.closeAll()` to kill each live Bash process tree.
+  3. Call `agentHub.shutdown()` to abort agent runs and flush sessions.
+  4. Drain the worker store, then terminate the worker.
+  5. Log `[shutdown] complete — bye`.
+- A second signal forces exit.

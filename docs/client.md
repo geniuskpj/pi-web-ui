@@ -1,514 +1,310 @@
-# Client — main.tsx, chat.tsx, storage, sync, connectivity
-
-> Updated 2026-12-12 · See also: [architecture.md](architecture.md) (data flows, trust model) ·
-[server.md](server.md) (exec bridge, /ws/sync hub) · [terminal.md](terminal.md) (command bridge consumer)
-
-Covers `src/main.tsx`, `src/ui/chat.tsx`, `src/storage.ts`, `src/local-storage-backend.js`,
-`src/session-sync.ts`, `src/ui/proxy-stream.ts`, `src/pi-import.ts`, `src/pi-tools.ts`, `src/llm.ts`,
-`src/id.ts`, `src/ui/markdown.ts`, `src/ui/file-picker.tsx`, `src/proxy-agent.ts`, `src/diag.ts`.
-
-## Boot (`main.tsx init()`)
-
-1. `?reset-storage`: delete IDB dbs (`pi-web-ui-app-v3`, legacy `pi-web-ui-app`) + clear localStorage →
-   redirect. (The `?nosync=1` / `?noproxy=1` flags an older README listed were NEVER implemented — the
-   sync client connects unconditionally and proxy state comes from localStorage; they were removed from
-   the README on 2026-10-21. Also dead: `system-prompt-dialog.tsx` exists in src/ but is not rendered
-   anywhere since the prompt-viewer button was removed.)
-2. Theme class before first paint (`theme` = system|light|dark + `.dark` on `<html>`; matchMedia
-   listener when in system mode).
-3. **fetch monkeypatch** (`src/server-auth.ts`, 2026-10-23): same-API = URL contains `/api/` or
-   `/ws/`; attaches `x-pi-web-token` from `localStorage["pi.webToken"]`, then classifies the reply
-   into the auth state the shell renders: `ok`, `no-token` (bare 401 → ONE `window.prompt` → store +
-   replay), `bad-token` (401 WHILE a token is stored — never prompts in a loop), `host-blocked` (403;
-   the banner shows the server's own reason, e.g. "Host/Origin not allowlisted") and `offline`. Both
-   used to be SILENT (an empty session list with no message); now an amber banner in the App shell
-   (Retry/Settings buttons) plus an inline note in the session dialog explain them.
-   **WebSocket patch**: appends `?token=` for `/ws/*` paths (WS cannot set headers) — since
-   2026-10-23 the server accepts the query form on `/ws/*` ONLY, so the token cannot leak through
-   Referer/browser history/proxy logs on plain HTTP.
-4. `piSystemPrompt` = resolvePiSystemPrompt(): `/api/pi/system` → base = wins-flagged WEB_SYSTEM.md or
-   SYSTEM.md, + wins-flagged APPEND_SYSTEM.md, joined; offline → undefined (chat default).
-5. `piServerTools` = fetchPiServerTools() — must be ready before Agent creation (tools are passed
-   synchronously in the constructor; toolsFactory is not used in this UI).
-6. Proxy defaults seeded synchronously: `pi.proxyEnabled` (default "1" over http) + `pi.proxyUrl`
-   (default `location.origin + "/api/proxy"`).
-7. `createAgent()` → render → `sessionSync.connect()` → `pagehide`/`visibilitychange` → flushSession.
-8. Background (never blocks paint): `/api/health` status dot, `fetchAndApplyConfig()` (8s timeout) with
-   default-model adoption, `?session=` restore (15s timeout).
-
-## Agent lifecycle (`main.tsx`)
-
-- `createAgent(initialState?)`: builds `new Agent` with systemPrompt/model/thinkingLevel/messages/tools
-  (undefined-valued overrides filtered so an explicit undefined can't clobber defaults, e.g.
-  `tools: undefined` crash), wires `agent.streamFn = createProxyStreamFn()` and
-  `agent.getApiKey = createApiKeyResolver(providerKeys)` on EVERY creation (session switches construct
-  a new Agent — losing this meant direct/unkeyed calls), subscribes:
-  - `message_end|message_update` / server `state-snapshot`: adopt the hub's sticky session title
-    (derived from the FULL initial transcript and preserved by compaction); only legacy mirrors fall
-    back to the first non-compaction user message. Tail-first windows, ⤒ expansion and the visible-turn
-    gate NEVER re-derive it. Lazily mint `currentSessionId = makeId()` (secure-context-safe v4) + URL
-    `?session=`; `saveSessionSoon()`.
-  - `agent_end`: `flushSession()` + sync push + **idle re-sync** — pi-agent-core flips `isStreaming`
-    in `finishRun()` AFTER agent_end listeners, so `agent.waitForIdle().then(notify)`.
-- Save pipeline: debounced 1200ms `saveSession()` (refuses deleted ids; requires both a user and an
-  assistant message) → SessionsStore.save (data + metadata) → `sessionSync.push(id)`.
-- `deleteSessionById`: `deletedSessionIds.add(id)` + clear save timer + clear `currentSessionId` BEFORE
-  navigating — a deleted session can't resurrect via the debounce or pagehide flush.
-- `loadSession(id)`: flush first; pull local store AND `/api/agent/session/:id`; winner = more
-  messages (local authoritative on-device); missing everywhere → prune the metadata entry (self-heal);
-  stale server mirror → re-push local; resolve the model object via the config cache (modelId →
-  provider models list → local model object → last-used); `createAgent({messages,...})` WITH history.
-
-## chat.tsx — rendering rules
-
-- Final messages (`state.messages`) render text as **markdown** (`renderMarkdownCached` — exact-string
-  memo, Map reset at 500 entries); the in-flight `state.streamingMessage` renders **plain text** (never
-  mark per-delta). Always render FROM STATE — no delta appends, no clears on `message_end`.
-- Sent text-file attachments start **collapsed** (`src/ui/file-attachments.ts` +
-  `FileAttachmentDetails`): ordinary prompt text stays visible, while each complete `--- file: … ---`
-  fenced block becomes a closed `<details>` with 📄 filename + line count. Expanding shows the exact
-  attached contents (bounded scroll), and **the path is a button** (as is **↗ open file**) that opens the
-  workspace explorer at that file (`openFileViewer` → `file-picker` in view mode with `initialFile`). The shared
-  `inlineTextAttachments()` serializer keeps the agent payload and inline editor verbatim;
-  `splitFileAttachments()` changes the VIEW only and leaves malformed/marker-like prose untouched.
-  Test: `npm run test:attachments`.
-- Thinking parts → collapsible `<details>` (open while streaming), plain text.
-- Tool rows keyed by `toolCall.id` (never index); results matched via a `toolCallId → toolResult` map;
-  running rows show UI-only partials (cap 4096 chars) replaced-not-concatenated; orphans (no result
-  after abort/error) inherit the parent message's stopReason chrome instead of "queued".
-- `msgIds` WeakMap gives stable keys across retries/edits so `<details>` collapse state survives.
-- Auto-scroll: `stick` ref; user wheel/touch unsticks (programmatic scrollTop fires onScroll — it would
-  re-stick and rubber-band during fast streams); re-stick near bottom (<10px).
-- 401 flow: on `agent_end` → `waitForIdle()` → inspect ONLY the last assistant message →
-  `looksLikeAuthError` (401/403/invalid-key regex) → prompt → store via providerKeys.
-- **Display by user turn (2026-10-27, `lib/display-gate.mjs` + `pi.turnWindow`):** the gate hides the
-  messages BEFORE the N-th newest user turn, N = Settings → Composer → *Turns visible* (`localStorage
-  pi.turnWindow`, default 3, `turnsVisiblePref()`/`setTurnsVisible()` in `chat.tsx` — the setter
-  dispatches `pi-turn-window-changed`, ChatView re-gates live from the LAST turn). The gate is a SEQ
-  (`gateSeqOfLastTurns`), so a prefix fill cannot invalidate it; `resolveGateSeq(gate, filledFrom,
-  msgs, turns)` re-anchors only a gate that points OUTSIDE the loaded window. **A null gate stays null**
-  — small sessions (no `sparse` envelope) and full state frames render EVERYTHING. Two user-reported
-  bugs came from the opposite rule: `resolveGateSeq(null, …)` used to mean “the last user turn”, so
-  every chat was gated (a one-turn session showed a ⤒ button that hid only its system message) and the
-  gated view was hardcoded to ONE turn. ⤒ reveals one more turn per click (`prevUserSeq`, from memory
-  when loaded, `/range` when not); the button appears only when something is really hidden and reports
-  `displayFrom` (in view) and `filledFrom` (not loaded) separately. Test: `npm run test:gate`.
-- Retry (2026-10-23): the button delegates to the HUB (`agent.retry()` → `{type:"retry"}` →
-  `{type:"retried"}` ack; the run streams as normal agent events). The hub drops the 429/error message
-  and calls `agent.continue()`, so the failed model call is re-issued against the SAME transcript: the
-  user turn appears exactly once (the old version here called `prompt()` with the last user text, which
-  APPENDED a second user message) and tool calls that already completed are NOT re-run; a failed resubmit
-  of an ✎ edit keeps its parked version. The `?local=1` in-browser loop mirrors the semantics locally
-  (`agent.continue()` + the dangling-toolCall repair — tool_use without tool_result is invalid for
-  Anthropic/OpenAI-style APIs).
-- Auto-retry (2026-10-23; backoff updated 2026-12-06): Settings → Retry (default ON, `localStorage
-  pi.autoRetry`), pushed after every attach (`{type:"set-auto-retry"}`). Only transient failures are retried
-  (429/rate-limit/quota/5xx/network). Default = 5 attempts with waits of 3s/6s/9s/10s/30s, plus 10–20%
-  jitter (max 5s); Retry-After wins up to 5 min. Attempts/base delay are editable (custom bases use exponential backoff).
-  The counter resets on success/user action; auth/context-overflow errors are never retried. Progress shows in the runtime preview ("retrying (2/5)…").
-- Composer: Enter=send / Shift+Enter=newline, IME-safe (isComposing/229), draft persisted
-  (`pi.web.draft`), auto-grow ≤200px, Send↔Stop with text labels, `sending` ref + a ≤1s busy-wait for
-  `isStreaming` as the double-send guard. Attachments: text files inlined as fenced blocks with a fence
-  longer than any inner backtick run + `--- file: path ---` markers (collapsed in the sent bubble;
-  clicking the path or **↗ open file** re-opens the explorer); images via the `images` param (MIME allowlist
-  png/jpeg/gif/webp, 8MB cap, max 4; text max 6); empty
-  text + images → single space (Anthropic rejects empty text blocks); failed sends restore draft AND
-  attachments.
-- Usage bar: last-call context % (prefers `usage.totalTokens`, else the 4-way sum; labeled "last-call"
-  because provider usage shapes differ) + session totals ↑↓$.
-
-## Find (chat + file viewer, 2026-10-28)
-
-**Chat** (`ui/find.tsx` + `chat.tsx`, `Ctrl/Cmd+F` or the header 🔍): the bar queries
-`GET /api/agent/session/:id/search` (server-side, whole session — see [server.md](server.md) §Find) and lists
-each hit as **role badge + turn + 1–2 lines of context** with the match marked by `<mark>` — the ONLY place
-the app draws one (markdown input/memoization is never touched).
-
-- **Seq-keyed, never index-keyed**: a prefix fill PREPENDS `state.messages`, so a hit is addressed by its
-  absolute seq (`data-seq` on the `.pw-anchor` wrapper) and re-resolved at jump time.
-- **Jump**: in the live window (and not behind the display gate) → `highlightSeq` outline + `details`
-  opened + `scrollIntoView`, auto-scroll pinned off. Otherwise a **read-only PEEK sheet**: the loaded slice
-  when the hit is already in memory, else ONE `/range` fetch (`ProxyAgent.peekRange` — fetch + gunzip +
-  header-validated, **never spliced** into `state.messages`; `fillWindow` would have to prepend up to the
-  hit and then mount everything behind the gate). The peek says `seq a–b · read-only peek · not in the live
-  window`; hits are steppable with Enter/Shift+Enter and the sheet closes with Esc.
-- **Staleness**: the response's `rewriteSeq` is compared with `state.sparse.rewriteSeq` — a rewrite
-  (edit/retry/restore/compact) marks the list dirty (“search again”); appends never invalidate it. A
-  mirror-only (`source: jsonl`) list is marked dirty as soon as the hub attaches. A session switch clears
-  everything (and the query).
-- **Honest status line**: `N matches · live transcript|saved mirror · M messages · K searched` (+`truncated`).
-  Searches `user`+`assistant` text only (tool output/thinking excluded in v1).
-- Ctrl/Cmd+F keeps the browser's native find when text is SELECTED in a field; otherwise it opens the bar.
-  The debounce is IMPERATIVE (a `setTimeout` in the input handler) — a deps-array effect silently did not
-  re-run in the live app during verification.
-- `window.__piFind` exposes the bar's state for debugging (like `__piGate`/`__PI_PROVIDERS`).
-
-**File viewer** (`ui/file-picker.tsx`): **ONE search box with a Name / Contents mode switch** (two stacked
-inputs were the "not good" part — sonnet review 2026-10-28); switching preserves each query, and switching TO
-Contents re-runs what is already typed. Contents searches the CURRENT directory on the server; the left pane
-switches to grouped results (`path (n)` + `line: text` with `<mark>`), the active hit is highlighted, and the
-status line sticks to the top of the scroller. Clicking a hit opens the file **at that line**; the preview head
-gains a `n / m matches in file` stepper (▲▼ + ✕, Enter/Shift+Enter while the box is focused) and a warning when
-the hit is past the 120k-char preview (never a silent landing at the end). `jumpTo()` carries the file's FULL
-path (`selPath`), so a hit from another directory previews/attaches correctly (`attachSel()`).
-
-**Per-line preview rendering** (`ui/line-split.ts`, user report 2026-10-28: "a bug in highlighting lines ui"):
-the hit line used to be an absolutely positioned BAND whose `top` came from the CSS line-height against the
-scroll container's padding box — off by the `<pre>`'s own padding, drifting with the sticky gutter, and
-impossible in the PROSE preview (no `<pre>` at all: a hit in a `.md`/`.txt` jumped nowhere). Every source line
-is now its own element (`<div class="pw-code-line" data-line="N">`, or `.pw-prose-line` for prose, both with a
-min-height so blank lines keep their row), built with ONE `innerHTML` write per file (`codeLinesHtml`, rebuilt
-on a jump so the hit carries `.pw-code-line-hit`) — the jump is then `querySelector('[data-line]')` +
-`scrollIntoView`, exact for code and prose alike. hljs spans that CROSS newlines are closed/re-opened per line
-by `splitHljsLines` (block comments, template literals) so the markup stays well-formed and copy still works.
-
-**Input-driven work is IMPERATIVE here, not a deps-array effect** (measured 2026-10-28, see
-[lessons.md](lessons.md) → "A deps-array useEffect can run with a stale closure"): both the chat find bar and
-this viewer search debounce inside the input handler with a `setTimeout` ref. A `useEffect(..., [q])` ran with
-the PREVIOUS query (Preact commits hook `_args` at diff time and the afterPaint flush invokes the previous
-render's callback), so the search fired for the wrong text or not at all.
-
-**Theme** (`ui/theme.ts`): `readTheme()/applyThemeClass()/setTheme()` own the `theme` key + `.dark` class; the
-header cycle button is gone (user request) and Settings → Appearance holds the select. The shell only applies
-the class at boot and follows the OS while `system` is selected.
-
-**Mobile chrome**: `@media (max-width: 800px), (pointer: coarse)` tightens the header — 32px buttons, zero flex
-`gap`, 4px padding (the visible spacing was the BUTTON's own slack, not the gap; `pointer: coarse` covers a
-phone browsing in desktop mode).
-
-## Model selector (`ui/model-selector.tsx`)
-
-Reads `window.__PI_PROVIDERS` (pi-import.ts, `pi.modelsCache`) — the SERVER's merged catalog
-(`lib/pi-catalog.mjs`; see [server.md](server.md) §Provider catalog), which now includes providers added
-in `.pi/models.json` and providers that only exist in `auth.json`. Every OPEN re-fetches
-`/api/pi/config` (async, `cfgTick` bumps the memo) so a hand-edited models.json is visible without a
-reload, and the group header appends `· custom` (origin `models.json`) / `· no key` (keyless provider) /
-`· +N from provider` (ids discovered from the provider's own `/models`, `discovered: true` → each row gets a
-`new` chip). Boot and picker-open requests can overlap: `fetchAndApplyConfig()` is LATEST-REQUEST-WINS, so
-an older response cannot replace newer discovered models in memory/localStorage. A `hidden (no key)` footer
-lists providers the UI cannot run, with reasons.
-
-Thinking-effort options in the composer and Settings share `lib/thinking-levels.mjs` with the hub. A
-model's `thinkingLevelMap` hides levels mapped to `null`; omitted `off`…`high` levels stay available,
-while `xhigh`/`max` need an explicit provider string. With NO map the web UI keeps its existing six
-choices (`off`…`xhigh`). Model switches and restored sessions clamp an unsupported saved level to the
-nearest supported one, and the hub applies the same rule to direct changes.
-
-## Data use: the image pipeline (2026-10-25 — model + wiring contract)
-
-**THE MODEL (user design, 2026-10-25):** the browser ENCODES every image (resize + webp/jpeg); only
-the encoded bytes are ever stored, as **binary** — never the raw original, never base64. The server
-keeps those bytes in the content-addressed media store (`data/media/<hash[0..1]>/<hash>`, disk-backed
-so a restart keeps them) and produces **base64 only when the LLM request is built**
-(`hydrateImageData`, at the one place a provider is called). Fetching a preview needs no decoding in JS:
-`<img src="/api/agent/session/:id/media/:hash">` and the browser decompresses any `Content-Encoding`.
-
-Two routes carry it: **`POST /api/agent/session/:id/media`** (body = the encoded image, `Content-Type`
-= its mime → `{hash, mimeType, bytes, encodings}`) and **`GET …/media/:hash`** (binary out; br/gz only
-when a stored variant pays — measured 0% for image formats, see
-`tests/image-compression.test.mjs`). The transcript then carries `{type:"image", mimeType, hash, bytes}`
-and a warm attach costs hashes instead of megabytes.
-
-**Retention (Settings → Data use → *Image storage*, `pi.imageRetention`):** *server* is the DEFAULT — the
-encoded bytes are persisted in the disk store, so any device can render them and a retry/fork/re-run
-still reaches them. *browser* keeps the bytes on the device: the upload then carries
-`x-pi-media-retention: browser`, the server stores them **in memory only** (`persist: false`) and forgets
-them on restart, and the browser is the source of truth (it must re-upload when the server needs an old
-image again). Both modes are one header apart, so switching later costs nothing.
-
-**No gz/br for images** (user decision 2026-10-25): measured ~0% on webp/jpeg/PNG (a brotli pass is even a
-few bytes bigger), so neither the store nor the media route compresses anything — one artefact, the
-encoded binary. The JSON/NDJSON paths keep their generic >2KB gzip gate, which is what pays when a legacy
-session still carries base64.
-
-### The client hop (LIVE since 2026-10-27)
-
-`ProxyAgent.setDataReduction(cfg)` exists, and the ATTACH handler re-pushes the stored levels on every
-(re)attach (next to `pushAutoRetrySetting`), because the hub's config is PER CONNECTION — a reload used to
-drop it and the whole feature read as "the setting does nothing" (report.md B1). Hub `note` frames now
-reach the composer chip through `agent.onNote`, and they no longer settle a pending prompt/steer reply
-(M1). The recalled images of ✎-edit AND Stop are hydrated before they go back into the composer (L1).
-
-**Latency (2026-10-27):** the visible cost of coalescing is the FIRST chunk, not the total. Every preset
-therefore carries `firstBytes` (thinking 64B, answer 32B, tool 512B): the first chunk of a block is
-released immediately (like live streaming), everything after it is coalesced, and the idle rule + the
-hard ceiling are driven by a per-socket 250ms tick on the server (`stream-reduce.mjs` `tick()`), so a
-slow provider can no longer leave held text invisible past the ceiling (report.md H2). Measured: the
-first text of a reasoning block now arrives +0.08s after the live baseline (was +1.6s), with the worst
-chunk still bounded at 1.6s.
-
-### What is still to wire (`src/ui/chat.tsx`)
-
-Settings → **Data use** stores two LEVELS and prints their resolved parameters:
-`pi.imageLevel` (`auto` · `high` · `medium` · `low` · `none`) and `pi.thinkingLevel`
-(`auto` · `paragraph` · `turnEnd` · `none`), plus advanced overrides (`pi.imageMaxEdge`,
-`pi.imageMinEdge`, `pi.imageMaxBytes`, `pi.imageQuality`, `pi.textLevel`, `pi.toolLevel`). All keys live in
-`src/ui/data-settings.ts` (the `pi.autoRetry` pattern: read on render, written on change, pushed to the
-hub through the optional `agent.setDataReduction()`).
-
-Every DECISION is pure and tested (`lib/data-reduction.mjs` → `resolveDataReduction()` /
-`planImageTransform()` / `planResizeTarget()`; `lib/thinking-flush.mjs` → `resolveThinkingPolicy()` /
-`resolveStreamPolicy()`; pinned by `tests/data-reduction.test.mjs` and `tests/thinking-flush.test.mjs`).
-The IMAGE half is enforced in the composer: `src/image-encode.ts` (the pixels) + the pure planner
-(the decisions). `tests/data-reduction.test.mjs` §I1 pins the wiring.
-
-### Where the bytes are born (`src/ui/chat.tsx`)
-
-Every add path funnels through **`addAttachment(name, src, { encode })`** — one place that decides,
-encodes, uploads and pushes the chip:
-
-| step | code (names are the anchors — line numbers drift) | what happens now |
-|---|---|---|
-| file/folder picker | `addPicked(f)` — the picker fetches `{kind:"image", base64, mimeType}` (8MB cap, token always required) | `base64 → Blob → encodeForModel()` → `POST …/media` → `{hash, mimeType, bytes}` |
-| clipboard paste | `onAddImage(name, file, mimeType)` — the paste handler hands over the **Blob** | same funnel; a 12MP paste is never materialised as base64 in the handler |
-| steer/stop recall | `onAddImage(..., im.data, im.mimeType, im.hash)` | the hash travels along, `encode: false` — the bytes are already on the server, nothing is re-encoded or re-uploaded |
-| restored message attachments | `onRestoreAttachments(files, imgs)` (edit/regenerate) | hydration only — **never re-encode** (same rule as above) |
-| chip render | `<img src={im.preview}>` | `preview` = `data:` URL of the **encoded** bytes (≤ the level's byte cap, not the original) |
-| pre-send guard | `imageBytes > 12MB → note(...)` | sums `im.bytes` (the encoded size) with a `data.length * 0.75` fallback |
-| send | `images.map(...)` → `agent.prompt(text, imgs)` | `{type:"image", mimeType, hash, bytes}` when uploaded, else `{data}` — so no base64 travels up, none is in the transcript, none is in the session file |
-
-A failed upload (offline, older server) keeps the base64 and the inline path still works — the composer
-never loses an image because of the transport.
-
-### `src/image-encode.ts` (the browser half)
-
-`encodeForModel(file, policy = resolvedImagePolicy())` → `{ blob, mimeType, bytes, width, height, resized, note }`
-and `uploadImage(blob, mimeType, sessionId)` → `{ hash, mimeType, bytes } | null`. The SIZE comes from
-`lib/image-dims.mjs` (pure header parser: PNG/JPEG/GIF/WebP/BMP, no decoder), which is what lets the
-resolution cap bind without materialising anything. Order matters:
-
-1. **Decide before decoding.** `mode: "original"`, a `PASSTHROUGH_MIME` format (svg/gif/heic…), or an
-   image that satisfies BOTH budgets *as measured from the header* returns the original **without
-   touching a decoder** — a screenshot never materialises, and a small-but-5000px-wide PNG is still
-   caught (the pure planner checks both budgets; the header is what makes that possible without pixels).
-   A file whose header cannot be read (exotic/truncated) falls back to the byte budget.
-2. **One capped decode.** `createImageBitmap(file, { imageOrientation: "from-image", resizeWidth: min(cap, width) })`:
-   a single axis preserves the aspect ratio, so a 12MP photo is never fully materialized (the
-   low-end-iOS OOM trap) — and because a resize axis is a *target*, clamping it to the header width is
-   what stops a narrow source from being upscaled. EXIF orientation is applied by the decoder, so the
-   bitmap's dims are the oriented ones and `planImageTransform` gets them with `orientation: 1`.
-3. **Plan, then draw.** `planImageTransform({ mimeType, bytes, width: bmp.width, height: bmp.height }, policy)`
-   returns the exact target + quality (`planResizeTarget`, byte cap + resolution cap + floor, quality
-   ladder). The canvas draws the bitmap into that target (one scale factor, both axes).
-4. **webp, then jpeg.** `convertToBlob`/`toBlob("image/webp")` first; a browser that answers with a
-   non-webp type (Safari, old Chrome) gets the jpeg retry. JPEG is only the fallback — it flattens alpha.
-5. **Replace the original when the encode is smaller** — or when the source was over the RESOLUTION cap
-   and the result at least fits the byte budget (the resolution cap is about what the model sees, so it
-   wins over a few kilobytes). Anything else, and any failure, returns the ORIGINAL blob: the composer
-   never loses an image, and `note` (the plan's reason, or "couldn't decode…") lands in the attach note.
-6. **Upload binary.** `POST /api/agent/session/:id/media` with `mediaUploadHeaders()` (`Content-Type` +
-   `x-pi-media-retention` from the localStorage setting) and the token for non-loopback peers. `null` on
-   any failure, and the caller keeps the base64 fallback.
-
-Notes worth keeping:
-
-1. **Never re-encode an attachment that came from a transcript** (restore, steer recall, stop recall): the
-   model already saw those exact bytes; a retry must resend the same image, not a re-compressed one.
-2. **The 4-image cap is applied after the plan** (`MAX_IMAGE_ATTACH`): a file that passes through
-   (HEIC/exotic) still counts as one, but a file the plan drops must not consume a slot.
-3. `imageLevel: "none"` means **do not decode at all** — zero cost, original bytes (the escape hatch).
-4. Passthrough is **never silent**: `note(plan.reason)` puts it in the composer's attach note
-   (HEIC on Chrome, SVG/GIF, tool screenshots, undecodable).
-5. EXIF: `createImageBitmap` returns *oriented* dimensions, so pass the bitmap's dims + `orientation: 1`
-   to `planImageTransform`; if you plan from metadata read before decoding, pass the raw dims + the EXIF
-   orientation (the pure layer swaps the axes for 5–8).
-6. Alpha: WebP keeps it, JPEG flattens onto white — that is why JPEG is only the runtime fallback
-   (Safari / old Chrome return a non-webp blob).
-7. Encode **on add**, not on send (≤4 images, bounded work; the send stays instant). The chip preview is
-   the `data:` URL of the ENCODED bytes — one extra in-memory copy, rooted out when the attachment is
-   removed or sent (`URL.createObjectURL` was the alternative, but every drop path would have to revoke).
-   Because the work is async, `addAttachment` keeps a `pendingAttach` count and `send()` WAITS for it
-   (bounded, 15s) and then reads the LIVE list through `getImages()` — otherwise a fast Enter after a
-   paste would send the turn without the photo (grok review 2026-10-28). The 12MB pre-send guard counts
-   INLINE payloads only: it protects the WS frame, and a hash-only part is a few dozen bytes.
-8. The upload knows nothing about the session policy: the retention HEADER is what makes the POST
-   memory-only, and the same choice is pushed over the WS so the hub's own writes agree (see `server.md`
-   §Retention).
-
-## Subagents in the UI (plan-subagents.md M3)
-
-Two components, one source of truth (`src/ui/peer-store.ts`, fed by the server's `peers` snapshot +
-`peer` deltas):
-
-* **`PeerStrip`** (`src/ui/peers.tsx`) — a chip per peer under the composer: `role · status · elapsed ·
-  current tool`, a `■` Stop on a running chip, `Stop all` when more than one runs, and an `at capacity`
-  hint when the concurrency cap is reached. Clicking a chip opens the panel. The elapsed time ticks
-  client-side (one 1 s interval) — the server is not asked to re-send it.
-* **`PeerPanel`** — the peer's OWN session, attached with a SECOND `ProxyAgent` (`pa.connect()`), so the
-  page's main agent keeps owning the route's session. It renders the child's messages through the shared
-  markdown renderer (roles + tool rows are compacted by `peerEntries()`), offers Stop / Retry, a Steer
-  box while the peer runs, and `open` (a new tab on `/s/<childId>`) for the full transcript with the
-  normal chat chrome. Control always goes through `agent.controlPeer(...)` → the WS `peer` verb → the
-  same hub operation a session uses.
-
-The `subagent` tool row gets a `↗ peer transcript` button (the same affordance the bash row has for the
-terminal dock) whenever the result's frozen `details` carry a `peerId`.
-
-**The UI never guesses.** A delta updates the list only after the server sent it; a terminal status can
-never be resurrected by a late progress frame (`peer-store.applyPeer`); a session switch clears the list
-(a chip from the previous session would be a lie); and the agent resets its peer view on every attach.
-
-## Session loading (tail-first) + IndexedDB cache
-
-The server decides TRANSFER sizes, the client decides DISPLAY granularity.
-
-- **Wire compression**: the full session `GET` gzips bodies >2KB; WS state frames use permessage-deflate
-  (`PI_WEB_WS_DEFLATE=off` disables).
-- **Tail-first attach**: a client advertising `tailFirst` gets only the last ~1MB of serialized messages
-  plus a sparse envelope (`{fromSeq, messageCount, rewriteSeq, rewrittenFrom}`); small chats attach fully.
-- **`GET /api/agent/session/:id/range`** serves a seq window (`fromSeq`/`toSeq`, or `tailBytes=`) as raw
-  `application/gzip` NDJSON — the same bytes go into IndexedDB and through `DecompressionStream` on read.
-  The 1MB cap keeps the HIGH end (windows stay adjacent to the loaded tail) and aligns the start down to a
-  user turn. Identity headers: `X-Session-Mutate-Epoch`, `X-Session-Message-Count`, `X-Range-From/To-Seq`,
-  `X-Rewritten-From` (chunks strictly below it survive rewrites).
-- **Aligned windows**: `/range` windows and live-written chunks share one 64-message boundary
-  (`lib/chunk-window.mjs`, imported by both sides), and the attach takes the client's cached reach (`haveTo`)
-  so a covered tail is not re-sent (measured: 1.49MB → 0 bytes, the prefix comes from IndexedDB; a miss falls
-  back to `/range`).
-- **IndexedDB cache** (`pi-session-cache`, schema v2): per-chunk gzip blobs keyed
-  `[sessionId, rewriteSeq, fromSeq]` + a coverage record per generation. Miss-set = interval diff. LRU 200MB
-  (superseded generations first). A rewrite never erases: the new generation is a fresh key space, the old one
-  is collected by `sweepStale()` (5-minute grace, 30-day hard TTL) on attach and tab focus. Live
-  write-through: the attached tail and every later turn are stored as they arrive, the remnant rewritten in
-  place on `agent_end`/idle/tab-hide. Wedge-proof: lazy open, 2s timeout per op (timeout = MISS), 3-failure
-  circuit breaker, per-session serialized writes, server fallback always available.
-- **Rewrite invalidation**: every rewrite (✎ edit / 🕘 restore / retry tail-drop / compact) bumps
-  `rewriteSeq` and records `rewrittenFrom`; cached chunks below it survive and the client validates the
-  generation on every read.
-- **Display by user turn**: sparse sessions render the last N turns (Settings → Composer → *Turns visible*,
-  `pi.turnWindow`, default 3); ⤒ reveals one more per click (memory or `/range`). Small chats render fully.
-- **Transfer policy**: `navigator.connection` (saveData/effectiveType/type) decides — fast links warm the
-  whole body into IDB in the background, metered links stay manual. Server fallback: `/api/health.netClass`.
-- **UI**: the session list shows each session's IDB footprint; the alive-sessions dialog has 🧹 clear (safe
-  during a live run — the cache is read-only data, in-flight writes are dropped by a generation guard).
-
-Measured: gzip chunk-ratio penalty nil; per-chunk decompress 3.4–5ms; a warm 7.3MB reopen = zero network.
-Full analysis in `pr-idb.md`.
-
-## Storage (`storage.ts` + `local-storage-backend.js`)
-
-- `LocalStorageBackend`: synchronous localStorage replacement for a wedged-IDB history. Layout:
-  `<dbName>:<store>:<key>` + a per-store `__keys` index JSON; values live in a memory Map hydrated per
-  store on first access; quota errors → evict the largest OTHER session once and retry → else keep in
-  memory only (the server mirror is durable). `getAllFromIndex` = scan + sort by field (not a real
-  index). `transaction()` is a plain sequential shim. `getDB()` throws (raw IDB is banned).
-- `ProviderKeysStore`: localStorage `pi.key.<provider>` is the CANONICAL fast tier (get/has read it
-  first; set/delete mirror it; list() unions both sources). Rationale: the IDB key read hung on some
-  devices; the pre-send key check must be instant.
-- **Settings → API keys now drive the SERVER catalog too (2026-12-06)**: typing a key (`add`/`replace`)
-  posts `POST /api/pi/key-set` (token-required) which writes `.pi/auth.json` atomically and refreshes
-  the provider catalog — so the provider and its models appear in the picker immediately (before, keys
-  were browser-only and the provider stayed "no key configured"). `remove` posts `POST /api/pi/key-remove`
-  and the provider drops out of the picker into the "hidden (no key)" footer. Both calls re-run
-  `fetchAndApplyConfig()` so the picker refreshes without a reload. The key is never logged or echoed
-  by the server. Duplicate display names are collapsed client-side. Plain Gemini chat uses Google's
-  OpenAI-compatible endpoint; tool turns switch to native generateContent to preserve thoughtSignature
-  and avoid the 400 "missing thought_signature" error.
-- `SessionsStore`: bodies in `sessions`, metadata in `sessions-metadata`; save/delete via the tx shim;
-  `updateTitle` bumps `lastModified` in BOTH stores (re-sort + server sync).
-
-## Session runtime status (fable5, 2026-10-21)
-
-`session-sync` keeps a VOLATILE `runtimeMap` (id → {status, startedAt, turn, currentTool, lastText,
-pendingPrompts, clients, seq}) fed by `{type:"runtime"}` delta frames (applied immediately, bypassing
-the 5s metadata throttle; seq-guard: stale frames dropped, idle deletes) and FULL-REPLACED from the
-embedded runtimes inside every "sessions" frame (restart/reconnect hygiene). `onRuntime(cb)` fires
-immediately; `seedRuntime()` ingests a REST /api/sessions boot snapshot. `syncHealthy()` reports
-whether the sync socket is OPEN — the runtime map is live only then. Consumers: session-list
-(live rows pinned top, badge, preview), main.tsx header activity button + resume banner +
-document.title, and the AliveSessionsDialog (below).
-
-## Alive sessions dialog (`src/ui/alive-sessions.tsx`, 2026-10-21)
-
-Dedicated live view of sessions with a RUNNING or ERROR server-side run (the full session list
-still shows everything). Header activity button (heartbeat icon) — the badge counts alive sessions
-EXCLUDING the current one ("other stuff needs me"), red when any error; the DIALOG lists ALL alive
-incl. current. Rows are derived from the runtime map on every render (stable sort: error → running
-→ done, startedAt desc — rows only reorder on status transitions, so Kill targets don't jitter);
-a 1s tick re-renders elapsed time. Titles resolve metadata.title → runtime.lastText tail →
-`Session <id8>`; metadata is fetched on open and re-fetched (throttled 3s) when an unknown
-sessionId appears. Row click navigates (`loadSessionById`); the CURRENT session's row just closes
-(no reload). Kill = two-stage inline confirm (Kill → "Confirm?" for 3s → `POST /api/agent/abort`)
-→ "stopping…" until the runtime frame flips; abort failures are SILENT (the run may have finished
-naturally in the same instant); error rows have no kill (nothing in-flight) but stay clickable.
-A row whose run finishes while open lingers 2s as "✓ done" (grace map), then drops. Footer shows
-live/paused via `syncHealthy()`. (Server-side counterpart: every runtime emission advances the hub
-seq — see docs/server.md — so runtime-only deltas are never dropped by the stale-frame guard.)
-
-## Session sync (`session-sync.ts`)
-
-- Push coalescing: one in-flight put per id; new pushes during flight mark `pushDirty` → re-push after.
-  Closed socket → `pendingPushes` set, flushed on open (with 0–400ms jitter after mass reconnect).
-- Pull: explicit `getSession(id)` with 6s timeout; responses only fulfill waiters (never auto-write).
-- Metadata merge (`sessions` broadcasts): throttled to 5s, `merging` guard (no overlapping passes),
-  tombstones (`sync-tombstones` in settings, 30-day TTL) suppress deleted ids reappearing from other
-  devices, per-id lastModified comparison, writes via the backend directly.
-
-## Connectivity (`ui/proxy-stream.ts`)
-
-- `shouldUseProxyForProvider`: zai/openai-codex/nvidia/unknown → proxy; anthropic only for
-  `sk-ant-oat*` or JSON config keys; openai/google/groq/openrouter/cerebras/xai/ollama/lmstudio → direct.
-- `applyProxyIfNeeded`: **clone-before-proxy** — returns a NEW model with
-  `baseUrl = proxyUrl + "/?url=" + encodeURIComponent(model.baseUrl)`; never mutates the catalog model.
-- `createProxyStreamFn`: proxy URL from localStorage-first getter → `streamSimple(target, ...)`.
-- `createApiKeyResolver`: `pi.key.<provider>` → backend store → `POST /api/pi/key` raced with a 5s
-  timeout, then a bounded second wait (8s) on the server promise only — a hung endpoint cannot hang the
-  run. Resolved keys are mirrored back to `pi.key.*`.
-- `looksLikeAuthError`: `/\b40[13]\b|unauthorized|forbidden|invalid[ _-]?(api[ _-]? )?key|api key|authentication/i`.
-
-## Server tools bridge (`pi-tools.ts`)
-
-`GET /api/exec/tools` once at boot (8s timeout, cached) → tool defs with an `execute()` that POSTs
-`/api/exec/tool` (`{tool, params, stream}`; client abort signal forwarded). Streaming tools (bash):
-parse NDJSON incrementally (buffer partial lines across chunks), `{type:"partial"}` →
-`onUpdate(partialResult)`, `{type:"result"}` → final; stream ending without a result → isError result.
-Non-stream JSON normalized to `{content:[{type:"text",text}]}`.
-
-## Message conversion (`llm.ts`)
-
-`defaultConvertToLlm` vendored (module-private upstream): keeps only user/assistant/toolResult roles
-(toolResults MUST survive so the model sees tool errors). `customConvertToLlm` first rewrites
-`system-notification` → user message wrapped in `<system>...</system>`.
-
-## Secure-context fallbacks (`id.ts`)
-
-`makeId()`: `crypto.randomUUID` → `getRandomValues`-built RFC4122 v4 (randomUUID is secure-context-only;
-the app is served over plain-http LAN IPs). `copyText()`: async Clipboard API → hidden-textarea
-`execCommand("copy")`.
-
-## Markdown / XSS (`ui/markdown.ts`)
-
-marked GFM + breaks; custom `code` renderer: fence info-string whitelisted (`/^[a-zA-Z0-9_+#.-]+$/`,
-only the first token), hljs only if the language is registered and input ≤ 20KB (ReDoS guard), else
-`escapeHtml`. Sanitize with DOMPurify `FORBID_ATTR: ["style","id","name"]` (no inline styles, no DOM
-clobbering); afterSanitizeAttributes hook forces `target=_blank rel="noopener noreferrer nofollow"` on
-links. Never throws (fallback = escaped source).
-
-## File explorer (`ui/file-picker.tsx`)
-
-Two panes: left = `/api/ws/files` listing (dirs first, files by mtime desc, name filter), right =
-preview via `/api/ws/file` (cached per path; generation counters `loadGen`/`selectGen` supersede stale
-responses). Preview cap 120KB chars; text attach cap 512KB (images exempt, server caps 8MB); prose
-extensions (md/txt/log) render as flow text, code files as hljs-highlighted `<pre>` with a sticky
-line-number gutter (no wrap so the gutter stays aligned). Multi-select checkboxes → sequential batch
-attach. `initialFile` opens at a file: load its parent dir, then `select(entry, dirOverride)` with the
-FRESH dir (the closure `path` is stale until the next render — the first-click bug). Last dir
-persisted (`pi.filePickerDir`) with root fallback if it vanished.
-
-## Server-side agent adapter (`proxy-agent.ts`, DEFAULT chat path since 2026-10-21)
-
-State mirror of pi-agent-core's event application (message_start/update → streamingMessage, message_end
-→ push, tool_execution_start/end → pendingToolCalls set copies, agent_start/end → isStreaming; partials
-(`tool_execution_update`) flow to chat.tsx's UI-only map via the event subscription). One WS with
-generation-guarded reconnect (exponential + jitter), subscribe-first attach semantics server-side,
-`whenReady` polling, `waitForIdle` with a 5min cap, follow-ups via `prompt()` → WS (`prompt` now also
-accepts `images`). `serverSide = true` flag drives the client behavior differences (no browser key
-prompt, no key-replacement 401 flow — keys live in `.pi/auth.json` on the server). The browser ALSO
-saves the mirrored transcript locally (session list stays instant offline) while the hub persists the
-authoritative JSONL copy server-side after every turn.
-
-## Diagnostics (`diag.ts`, `diag-panel.tsx`)
-
-2000-entry ring buffer with weighted levels (`?log=` / panel sets the level; localStorage
-`pi.logLevel`), warn/error always mirrored to console, trace ids, FAB drawer with warn/error filters,
-"Copy Diagnostics" (client + `/api/debug/state` server snapshot), `buildId` parsed from the script tag.
+# Client — browser runtime and UI reference
+Updated 2026-12-21
+
+This document covers browser startup, chat and workspace UI, attachments, session state, connectivity, and diagnostics. See [architecture.md](architecture.md) for the module map, data flows, and trust model.
+
+## Boot
+
+`init()` in `src/main.tsx` starts the client:
+
+1. Handle `?reset-storage`. Delete the IndexedDB databases `pi-web-ui-app-v3` and `pi-web-ui-app`, clear localStorage, and redirect.
+2. Apply the [theme](#theme-and-mobile-chrome) before first paint.
+3. Install the browser auth hooks in `src/server-auth.ts`.
+4. Resolve `piSystemPrompt` with `resolvePiSystemPrompt()`. `/api/pi/system` supplies the selected `WEB_SYSTEM.md` or `SYSTEM.md` base and the selected `APPEND_SYSTEM.md`, as indicated by their `wins` flags. Join the base and append text. Offline, return `undefined` so chat uses its default.
+5. Populate `piServerTools` with `fetchPiServerTools()`. Finish before constructing the agent: the constructor takes tools synchronously, and this UI does not use `toolsFactory`.
+6. For `?local=1`, seed the [proxy defaults](#connectivity-local1-only) synchronously.
+7. Call `createAgent()`, render, and call `sessionSync.connect()`. Flush sessions on `pagehide` and `visibilitychange`.
+
+Background work does not block paint: `/api/health` updates the status dot, `fetchAndApplyConfig()` adopts the configured default model (8s timeout), and `?session=` restores a session (15s timeout).
+
+### Browser-to-server auth
+
+The fetch wrapper in `src/server-auth.ts` treats URLs containing `/api/` or `/ws/` as API requests. It attaches `x-pi-web-token` from `localStorage["pi.webToken"]` and classifies the result:
+
+| State | Client behavior |
+|---|---|
+| `ok` | The request is authorized. |
+| `no-token` | A bare `401` triggers one `window.prompt`. Store the supplied token and replay the request. |
+| `bad-token` | A `401` with a stored token does not trigger a prompt loop. |
+| `host-blocked` | A `403` surfaces the server's reason, such as “Host/Origin not allowlisted.” |
+| `offline` | The server could not be reached. |
+
+The shell shows auth or connectivity problems in an amber banner with Retry and Settings actions. The session dialog also shows an inline note. The WebSocket wrapper appends `?token=` on `/ws/*` because browser WebSockets cannot set request headers. The server accepts query tokens only on WebSocket paths. This web token is distinct from the provider keys used for model calls.
+
+### Theme and mobile chrome
+
+- `readTheme()`, `applyThemeClass()`, and `setTheme()` in `src/ui/theme.ts` own the `theme` preference (`system`, `light`, or `dark`) and the `.dark` class on `<html>`. The shell applies the class at boot and follows `matchMedia` changes while `system` is selected. Change the preference in Settings → Appearance.
+- The header uses 32px buttons, zero flex gap, and 4px padding under `@media (max-width: 800px), (pointer: coarse)`. The coarse-pointer rule also covers phones browsing in desktop mode.
+
+## Default agent: `ProxyAgent`
+
+`ProxyAgent` in `src/proxy-agent.ts` is the default chat path. `serverSide = true` tells the UI not to prompt for a browser provider key or run the local provider-key replacement flow. Model calls use server credentials. The browser saves a local mirror for fast offline session lists; the hub saves the authoritative JSONL after each turn.
+
+| Events | Mirrored client state |
+|---|---|
+| `message_start`, `message_update` | Update `streamingMessage`. |
+| `message_end` | Append the completed message. |
+| `tool_execution_start`, `tool_execution_end` | Publish copies of the `pendingToolCalls` set. |
+| `tool_execution_update` | Send partial output to the UI-only map in `src/ui/chat.tsx`, through the event subscription. |
+| `agent_start`, `agent_end` | Update `isStreaming`. |
+
+- The adapter uses one WebSocket with generation-guarded reconnects, exponential backoff, and jitter. Attach is subscribe-first on the server; see [server.md](server.md) for the hub protocol.
+- `whenReady()` polls for readiness. `waitForIdle()` has a 5-minute cap.
+- `prompt(text, images)` sends turns and follow-ups over the socket. It accepts image parts as well as text.
+
+## Agent and session lifecycle
+
+`createAgent(initialState?)` in `src/main.tsx` selects the default adapter or the in-browser agent for `?local=1`.
+
+- **Local construction:** Pass `systemPrompt`, `model`, `thinkingLevel`, `messages`, and `tools` to `new Agent`. Filter out `undefined` overrides so defaults survive. Install `createProxyStreamFn()` and `createApiKeyResolver(providerKeys)` on every local agent, including agents created on session switches.
+- **Message updates and snapshots:** On `message_end` / `message_update` or a server `state-snapshot`, adopt the hub's sticky title. It comes from the full initial transcript and survives compaction. Legacy mirrors may fall back to the first non-compaction user message. Tail-first loading, older-turn expansion, and the display gate do not re-derive it. Lazily mint `currentSessionId` with `makeId()`, set `?session=`, and call `saveSessionSoon()`.
+- **End of run:** On `agent_end`, call `flushSession()` and push sync. Re-notify after `agent.waitForIdle()`: pi-agent-core's `finishRun()` clears `isStreaming` after `agent_end` listeners execute.
+- **Save:** Debounce `saveSession()` by 1200ms. Reject deleted IDs and require both a user and an assistant message. Write the body and metadata through `SessionsStore.save()`, then call `sessionSync.push(id)`.
+- **Delete:** `deleteSessionById()` adds the ID to `deletedSessionIds`, clears the save timer, and clears `currentSessionId` before navigating. Neither the debounce nor a page-hide flush can resurrect the session.
+- **Load:** `loadSession(id)` flushes first, then reads the local store and `/api/agent/session/:id`. Prefer the copy with more messages; the local copy is authoritative on-device. Prune the metadata if neither copy exists. Re-push local data if the server mirror is stale. Resolve the model from its ID via the cached provider model list, then the local model object, then the last-used model. Pass the history to `createAgent({messages, ...})`.
+
+## Chat rendering and composer
+
+### Message rendering
+
+| Area | Rule in `src/ui/chat.tsx` |
+|---|---|
+| Completed text | Render `state.messages` as Markdown with `renderMarkdownCached()`. Memoize exact strings and reset the map at 500 entries. |
+| In-flight text | Render `state.streamingMessage` as plain text. Render from state; do not append deltas, parse Markdown per delta, or clear text on `message_end`. |
+| Thinking | Render plain text in collapsible `<details>`, open while streaming. |
+| Tool rows | Key by `toolCall.id`, not index. Match results by `toolCallId`. Replace, rather than append, UI-only partials capped at 4096 characters. Rows without a result after abort or error inherit the parent message's `stopReason` instead of showing “queued.” |
+| Message identity | The `msgIds` WeakMap keeps keys stable across retry and edit so `<details>` state survives. |
+| Auto-scroll | The `stick` ref tracks whether to follow the bottom. Wheel or touch input unsticks it. Programmatic `scrollTop` also fires `onScroll`; do not let that event re-stick during a stream. Re-stick within 10px of the bottom. |
+
+`FileAttachmentDetails` in `src/ui/chat.tsx` renders each complete `--- file: … ---` fenced block as closed `<details>` with a filename and line count. The expanded body shows the exact contents in a bounded scroller. Ordinary prompt text stays visible. In `src/ui/file-attachments.ts`, `inlineTextAttachments()` preserves the contents in both the payload and the inline editor. It uses a fence longer than any inner backtick run. `splitFileAttachments()` changes only the view and leaves malformed or marker-like prose untouched. Test: `npm run test:attachments`.
+
+### Display by user turn
+
+- Settings → Composer → **Turns visible** defaults to 3 (`pi.turnWindow`). In `src/ui/chat.tsx`, `turnsVisiblePref()` reads it and `setTurnsVisible()` emits `pi-turn-window-changed`. `ChatView` reapplies the gate from the latest turn.
+- `gateSeqOfLastTurns()` in `lib/display-gate.mjs` hides messages before the Nth newest user turn in a gated view. It stores an absolute sequence number, so prepending older messages does not shift the gate.
+- `resolveGateSeq(gate, filledFrom, msgs, turns)` re-anchors only if a non-null gate falls outside the loaded window. **A null gate stays null.** Small sessions without a `sparse` envelope and full state frames render in full.
+- The ⤒ button appears only when content is hidden. Each click reveals one older user turn using `prevUserSeq`, from memory when possible or through `/range` otherwise. `displayFrom` marks the visible start; `filledFrom` marks the loaded start. Test: `npm run test:gate`.
+
+### Send and retry
+
+- In `src/ui/chat.tsx`, Enter sends and Shift+Enter inserts a newline. Check `isComposing` and key code `229` for IME input. Persist drafts under `pi.web.draft` and grow the input up to 200px.
+- `send()` switches the labeled Send/Stop action and guards against double sends with the `sending` ref and a bounded wait of up to 1s for `isStreaming`. A failed send restores both draft and attachments.
+- Attach up to six text files. Send images separately via the `images` argument; see [Image attachments](#image-attachments) for formats and limits. For an image-only turn, send a single space as text because Anthropic rejects empty text blocks.
+- The usage bar in `src/ui/chat.tsx` prefers `usage.totalTokens` for last-call context percentage, otherwise it sums the four token fields. The “last-call” label accounts for differences in provider usage reporting. The bar also shows session input, output, and cost totals (↑↓$).
+- Retry calls `agent.retry()`. `ProxyAgent` sends `{type:"retry"}`, receives `{type:"retried"}`, and streams the new run as ordinary agent events. The hub drops the failed assistant message and calls `agent.continue()` on the same transcript. It does not duplicate the user turn or rerun completed tools. A failed edit resubmission keeps its parked version. Under `?local=1`, the browser uses `agent.continue()` and repairs dangling `toolCall` parts so Anthropic/OpenAI-style requests do not contain tool calls without results.
+- Settings → Retry stores `pi.autoRetry` (on by default). `pushAutoRetrySetting` sends `{type:"set-auto-retry"}` after every attach. The runtime preview shows progress, such as `retrying (2/5)…`. See [server.md](server.md) for hub retry eligibility, limits, and timing.
+
+## Chat find
+
+`src/ui/find.tsx` and `src/ui/chat.tsx` query `GET /api/agent/session/:id/search` across the whole session. See [server.md](server.md) for the search protocol.
+
+- **Open:** Use Ctrl/Cmd+F or the header search button. If text is selected in a field, keep the browser's native find shortcut.
+- **Results:** Show a role badge, turn, and one or two context lines per hit. Highlight matches with `<mark>` in the search UI, not in the chat Markdown or its memoization. Search user and assistant text only; omit thinking and tool output.
+- **Status:** Show `N matches · live transcript|saved mirror · M messages · K searched`, plus `truncated` when applicable.
+- **Identity:** Resolve each hit at jump time using its absolute sequence number. The `.pw-anchor` wrapper carries `data-seq`; a prefix fill can change array indices.
+- **Jump:** For a hit in the visible live window, set `highlightSeq`, open its `<details>`, call `scrollIntoView()`, and disable auto-scroll. For a hidden or unloaded hit, open a read-only peek. Use the loaded slice if available. Otherwise, `ProxyAgent.peekRange()` in `src/proxy-agent.ts` fetches one range, validates its headers, and gunzips it. Unlike `fillWindow()`, it does not splice the result into `state.messages` or mount intervening history.
+- **Peek:** Label the slice `seq a–b · read-only peek · not in the live window`. Step through hits with Enter or Shift+Enter. Close with Esc.
+- **Staleness:** Compare the response's `rewriteSeq` to `state.sparse.rewriteSeq`. Edit, retry, restore, and compact can mark results dirty (“search again”); appends do not. Mark `source: jsonl` results dirty when the hub attaches. Switching sessions clears results and the query.
+- **Debug:** `window.__piFind` exposes find state alongside debug globals such as `window.__piGate` and `window.__PI_PROVIDERS`.
+
+Chat find and file contents search debounce with a `setTimeout` ref in the input handler, not a dependency-array effect. See [lessons.md](lessons.md) for the stale-closure behavior.
+
+## File explorer
+
+`src/ui/file-picker.tsx` provides two panes:
+
+| Pane | Behavior |
+|---|---|
+| Listing | `/api/ws/files` returns directories first, then files ordered by descending modification time. Name mode filters the listing. |
+| Preview | `/api/ws/file` is cached per path. `loadGen` and `selectGen` supersede stale responses. Preview stops at 120,000 characters. |
+| Attach | Multi-select checkboxes queue a sequential batch. Text attachments are capped at 512KB. Images use the separate 8MB limit. |
+
+- **Open an attached file:** The path button and ↗ **open file** action call `openFileViewer()` from `src/ui/chat.tsx`. The explorer opens in view mode with `initialFile`. It loads the parent directory, then calls `select(entry, dirOverride)` with the loaded directory rather than waiting for the `path` closure to update.
+- **Remember location:** `pi.filePickerDir` stores the last directory. Fall back to the workspace root if it no longer exists.
+- **Render previews:** `.md`, `.txt`, and `.log` use flow text. Code uses a highlighted, non-wrapping `<pre>` with a sticky line-number gutter.
+
+### Name and contents search
+
+- One search box switches between Name and Contents. Preserve the query for each mode. Switching to Contents reruns its query.
+- Contents searches the current directory on the server. The left pane shows grouped results (`path (n)` and `line: text`), with `<mark>` on matches and a distinct active hit. The status line sticks to the top of the scroller.
+- `jumpTo()` opens the hit at its source line and keeps the full `selPath`. Preview and `attachSel()` therefore target the right file even for hits in another directory.
+- The preview header shows `n / m matches in file`, ▲/▼ controls, and ✕. Enter and Shift+Enter step through hits while the search box is focused. Hits beyond the preview cap show a warning.
+
+### Per-line preview
+
+- `codeLinesHtml()` and `splitHljsLines()` in `src/ui/line-split.ts` produce line-addressable markup. Each source line has `data-line="N"` and uses `.pw-code-line` for code or `.pw-prose-line` for prose. A minimum height preserves blank rows.
+- Preview markup is inserted with one `innerHTML` write per file. A jump rebuilds the markup with `.pw-code-line-hit` on the target, then finds it via `querySelector()` and calls `scrollIntoView()`.
+- `splitHljsLines()` closes and reopens highlight spans across newlines, such as block comments and template literals. The markup stays well-formed and copy works across lines.
+
+## Model selector
+
+- `src/ui/model-selector.tsx` reads `window.__PI_PROVIDERS`, backed by `pi.modelsCache` in `src/pi-import.ts`. See [server.md](server.md) for the provider catalog.
+- Every picker open fetches `/api/pi/config` asynchronously. `cfgTick` refreshes the memoized list so catalog edits appear without a reload. In `src/pi-import.ts`, `fetchAndApplyConfig()` applies only the latest request: a slow boot response cannot overwrite a newer picker response in memory or localStorage.
+- Group labels show `· custom` for `models.json` origins, `· no key` for keyless providers, and `· +N from provider` for discovered IDs. Rows with `discovered: true` get a `new` chip. The `hidden (no key)` footer lists unavailable providers and their reasons.
+
+The composer, Settings, and hub share `lib/thinking-levels.mjs`:
+
+| `thinkingLevelMap` | Available options |
+|---|---|
+| Level mapped to `null` | Hide it. |
+| Map present; level omitted | Keep `off` through `high` available. `xhigh` and `max` each require an explicit provider string. |
+| No map | Offer the six choices from `off` through `xhigh`. |
+
+Model switches and session restores clamp unsupported saved levels to the nearest supported one. The hub applies the same rule to direct changes.
+
+## Data use settings
+
+`src/ui/data-settings.ts` owns the Settings → Data use preferences. The UI displays resolved values, reads settings on render, and writes on change.
+
+| Preference | Values or purpose |
+|---|---|
+| `pi.imageLevel` | `auto`, `high`, `medium`, `low`, `none` |
+| `pi.thinkingLevel` | `auto`, `paragraph`, `turnEnd`, `none` |
+| `pi.imageMaxEdge`, `pi.imageMinEdge`, `pi.imageMaxBytes`, `pi.imageQuality` | Advanced image overrides |
+| `pi.textLevel`, `pi.toolLevel` | Advanced stream overrides |
+| `pi.imageRetention` | Image storage choice: `server` (default) or `browser` |
+
+- Clients with `agent.setDataReduction()` push changes to the hub. `ProxyAgent.setDataReduction()` resends the stored configuration on every attach because the hub settings are per connection. Hub `note` frames reach the composer chip via `agent.onNote` without settling a pending prompt or steer reply.
+- `resolveDataReduction()`, `planImageTransform()`, and `planResizeTarget()` in `lib/data-reduction.mjs` resolve image policy. `resolveThinkingPolicy()` and `resolveStreamPolicy()` in `lib/thinking-flush.mjs` resolve stream policy. See `tests/data-reduction.test.mjs` and `tests/thinking-flush.test.mjs`; §I1 of the former covers composer wiring.
+- See [server.md](server.md) for stream coalescing and media retention. The client sends the retention choice in `x-pi-media-retention` on uploads and pushes the same setting over the WebSocket so hub writes follow it.
+
+## Image attachments
+
+`addAttachment(name, src, { encode })` in `src/ui/chat.tsx` handles planning, encoding, uploading, and adding each image chip. The input cap is 8MB per image. PNG, JPEG, GIF, and WebP are common inputs; passthrough formats such as SVG and HEIC are not rejected just because they are outside that set. Acceptance by the composer does not guarantee browser preview or provider support.
+
+| Entry point | Client behavior |
+|---|---|
+| `addPicked(f)` | The file or folder picker fetches `{kind:"image", base64, mimeType}` with a token. Convert base64 to a `Blob` for encoding. |
+| Clipboard `onAddImage(name, file, mimeType)` | Pass the pasted `Blob` directly. The paste handler does not materialize it as base64. |
+| Steer or Stop recall via `onAddImage(..., im.data, im.mimeType, im.hash)` | Hydrate recalled images for the composer. Carry the hash and use `encode: false`. |
+| `onRestoreAttachments(files, imgs)` for edit or regenerate | Hydrate transcript images without re-encoding. Reuse the exact bytes the model saw; reuse an existing hash instead of re-uploading those bytes during recall. |
+
+- Apply `MAX_IMAGE_ATTACH` (four images) after planning. Passthrough counts as one image; a dropped image consumes no slot.
+- Encode on add, not on send. The chip's `im.preview` is a `data:` URL of the selected bytes, not a second copy of the original when the image was transformed. That preview copy is released when the attachment is removed or sent.
+- `addAttachment()` tracks async work with `pendingAttach`. `send()` waits up to 15s, then reads the live list with `getImages()`.
+- `imageBytes` enforces a 12MB pre-send guard for inline WebSocket payloads only. Count `im.bytes`, with `data.length * 0.75` as a fallback. Exclude hash-only parts. Over the limit, report it with `note(...)`.
+- `agent.prompt(text, imgs)` sends `{type:"image", mimeType, hash, bytes}` for uploaded images. This keeps base64 out of the turn and its saved transcript. If upload fails, keep the base64 and send an inline `data` part so the attachment is not lost. Hash-backed previews can also use the media URL directly as an `<img>` source.
+
+### Encode and upload
+
+`encodeForModel(file, policy = resolvedImagePolicy())` in `src/image-encode.ts` returns `{blob, mimeType, bytes, width, height, resized, note}`.
+
+1. **Decide before decoding.** Read dimensions with `lib/image-dims.mjs`, a PNG/JPEG/GIF/WebP/BMP header parser. Keep the original for `mode: "original"` (`imageLevel: "none"`), `PASSTHROUGH_MIME` formats such as SVG, GIF, and HEIC, or files that meet both byte and resolution budgets. A small but very wide image still hits the resolution cap. If the header is unreadable, fall back to the byte budget. Surface passthrough reasons in the composer note.
+2. **Decode once, at a capped size.** Call `createImageBitmap()` with `imageOrientation: "from-image"` and `resizeWidth: min(cap, width)`. One resize axis preserves aspect ratio and avoids materializing the full image. Clamping to source width avoids upscaling. Use oriented bitmap dimensions and `orientation: 1` when planning from the bitmap. When planning from raw metadata instead, pass the original dimensions and EXIF orientation; the planner swaps axes for orientations 5–8.
+3. **Plan, then draw.** Pass MIME type, byte size, and dimensions to `planImageTransform()`. `planResizeTarget()` applies the byte and resolution caps, dimension floor, and quality ladder. Draw to the target using one scale factor for both axes.
+4. **Prefer WebP.** Try `convertToBlob()` or `toBlob("image/webp")`. If the browser returns a different type, retry as JPEG. WebP preserves alpha; the JPEG fallback flattens it onto white.
+5. **Keep the better result.** Replace the source if the encode is smaller, or if the source exceeded the resolution cap and the resized result fits the byte budget. Otherwise keep the original. On failure, keep the original and pass the reason, such as “couldn't decode…”, to the attach note.
+6. **Upload binary.** `uploadImage(blob, mimeType, sessionId)` posts the selected blob to `/api/agent/session/:id/media`. `mediaUploadHeaders()` supplies `Content-Type` and `x-pi-media-retention`; non-loopback peers also receive the token. The client uses `{hash, mimeType, bytes}` on success and falls back to inline data on `null`. The media transfer uses the selected binary bytes, without a gzip or Brotli layer.
+
+## Subagents
+
+`src/ui/peer-store.ts` is the source of UI peer state. The server sends a `peers` snapshot and subsequent `peer` deltas.
+
+| Component | Behavior |
+|---|---|
+| `PeerStrip` in `src/ui/peers.tsx` | Shows a chip per peer: role, status, elapsed time, and current tool. Running peers get Stop; multiple running peers also get Stop all. At the concurrency limit, show `at capacity`. A single 1s client interval updates elapsed time without asking the server for another frame. |
+| `PeerPanel` in `src/ui/peers.tsx` | A chip opens the child's session through a second `ProxyAgent` (`pa.connect()`), leaving the main agent attached to the route's session. Render the child's transcript with shared Markdown and compact role and tool rows via `peerEntries()`. Offer Stop, Retry, Steer while running, and `open` to view `/s/<childId>` in a new tab with the normal chat UI. |
+
+- `agent.controlPeer(...)` sends the WebSocket `peer` verb, which invokes the corresponding session operation on the hub.
+- A `subagent` tool result with `peerId` in its frozen `details` gets a ↗ **peer transcript** button. It uses the same pattern as the bash row's terminal-dock action; see [terminal.md](terminal.md).
+- `applyPeer()` ignores late progress that would resurrect a terminal status. Only server frames update the list. Session switches clear it, and the adapter resets its peer view on attach.
+
+## Tail-first loading and IndexedDB
+
+The server chooses what to transfer; the client chooses what to show. See [server.md](server.md) for the attach envelope, `/range` protocol, compression, and chunk alignment.
+
+- The client advertises `tailFirst` and its cached reach (`haveTo`). A covered tail can come from IndexedDB; misses fall back to `/range`. The cache stores gzip NDJSON chunks as received and decodes them with `DecompressionStream` on read. Shared chunk boundaries come from `lib/chunk-window.mjs`.
+- Use `rewriteSeq` and `rewrittenFrom` to detect invalidation after edit, restore, retry tail-drop, or compact. Validate the generation on every read. Chunks entirely below the rewrite boundary can survive.
+- Transfer policy reads `navigator.connection` (`saveData`, `effectiveType`, `type`) and falls back to `/api/health.netClass`. Fast connections warm the whole session into IndexedDB in the background. Metered connections fetch older history on demand.
+- Window loading does not set display granularity. See [Display by user turn](#display-by-user-turn).
+
+| Cache property | Client behavior |
+|---|---|
+| Schema | `pi-session-cache`, version 2. Store gzip blobs under `[sessionId, rewriteSeq, fromSeq]` and a coverage record per generation. Compute misses by interval difference. |
+| Eviction | 200MB LRU, with superseded generations evicted first. Rewrites start a new key space rather than erasing the old one. `sweepStale()` runs on attach and tab focus, with a 5-minute grace period and a 30-day hard TTL. |
+| Write-through | Cache the attached tail and subsequent turns as they arrive. Rewrite the trailing partial chunk in place on `agent_end`, idle, or tab hide. Serialize writes per session. |
+| Failure handling | Open lazily. Treat a 2s operation timeout as a miss and trip the circuit breaker after three failures. Server fetch remains available. |
+| UI | Show each session's footprint in the session list. The Alive sessions dialog can clear cached data during a live run. A generation guard drops in-flight writes after a clear. |
+
+See [pr-idb.md](pr-idb.md) for cache analysis.
+
+## Storage and API key settings
+
+| Store | Contract |
+|---|---|
+| `LocalStorageBackend` in `src/local-storage-backend.js` | Synchronous fallback when IndexedDB history stalls. Keys use `<dbName>:<store>:<key>` and a JSON `__keys` index per store. Hydrate each store's in-memory `Map` on first access. On quota failure, evict the largest other session and retry once. If it still fails, keep the change in memory; the server mirror remains durable. |
+| `ProviderKeysStore` in `src/storage.ts` | `pi.key.<provider>` is the primary fast tier for local provider keys. `get()` and `has()` read it first; writes and deletes mirror it, and `list()` unions both sources. The pre-send check does not have to wait on IndexedDB. |
+| `SessionsStore` in `src/storage.ts` | Keep bodies in `sessions` and metadata in `sessions-metadata`. Save and delete through the transaction shim. `updateTitle()` bumps `lastModified` in both stores for sorting and sync. |
+
+`LocalStorageBackend.getAllFromIndex()` scans and sorts by field rather than using a real index. `transaction()` is a sequential shim. `getDB()` throws; callers cannot use raw IndexedDB through this backend.
+
+In Settings → API keys, `add` and `replace` call the token-required `POST /api/pi/key-set`; `remove` calls `POST /api/pi/key-remove`. After either action, `fetchAndApplyConfig()` refreshes the picker without a reload. A configured provider can become selectable; an unavailable provider moves to the `hidden (no key)` footer. The client collapses duplicate display names. See [server.md](server.md) for credential persistence and catalog refresh.
+
+## Session sync and runtime status
+
+`src/session-sync.ts` synchronizes session mirrors and keeps a separate live runtime view.
+
+| Operation | Client behavior |
+|---|---|
+| Push | Allow one in-flight put per ID. Set `pushDirty` if another push arrives during flight, then push again after completion. While disconnected, collect IDs in `pendingPushes`. Flush on open with 0–400ms jitter after mass reconnect. |
+| Pull | `getSession(id)` waits up to 6s. Replies resolve explicit waiters and do not automatically write to storage. |
+| Metadata merge | Throttle `sessions` broadcasts to 5s and use the `merging` guard to avoid overlapping passes. Compare `lastModified` per ID and write through the backend. The `sync-tombstones` setting suppresses deleted IDs for 30 days. |
+| Runtime deltas | Apply `{type:"runtime"}` immediately, outside the metadata throttle. Drop stale sequence numbers and remove entries on idle. |
+| Runtime snapshots | Replace `runtimeMap` with the runtimes embedded in each `sessions` frame. `seedRuntime()` ingests the boot snapshot from `/api/sessions`. |
+
+- `runtimeMap` is volatile and keyed by session ID. Entries carry `status`, `startedAt`, `turn`, `currentTool`, `lastText`, `pendingPrompts`, `clients`, and `seq`.
+- `onRuntime(cb)` fires immediately. `syncHealthy()` reports whether the sync socket is open; runtime state is live only while it is open.
+- The session list pins live rows and shows badges and previews. `src/main.tsx` uses runtime state for the header activity button, resume banner, and `document.title`. See [server.md](server.md) for hub runtime frames and sequence numbers.
+
+### Alive sessions dialog
+
+- `src/ui/alive-sessions.tsx` reads `runtimeMap`. The header badge excludes the current session and turns red on error. The dialog includes the current session; the full session list still shows non-live sessions.
+- Sort by error, running, then done, with newer `startedAt` first within each group. Resolve titles from `metadata.title`, the tail of `runtime.lastText`, then `Session <id8>`. A row opens via `loadSessionById`; the current row just closes the dialog. The footer reports live or paused via `syncHealthy()`.
+- Kill is available only for active runs. Confirm inline, then send `POST /api/agent/abort`. After a successful request, show `stopping…` until runtime state changes. Abort failures do not surface a separate error; the run may already have ended. Error rows remain navigable but have no Kill action.
+
+## Connectivity (`?local=1` only)
+
+These rules apply to the in-browser agent, not the default `ProxyAgent`.
+
+`init()` in `src/main.tsx` seeds `pi.proxyEnabled` (default `"1"` over HTTP) and `pi.proxyUrl` (default `location.origin + "/api/proxy"`). In `src/ui/proxy-stream.ts`, `shouldUseProxyForProvider()` selects a route when proxying is enabled:
+
+| Providers | Route |
+|---|---|
+| `zai`, `openai-codex`, `nvidia`, unknown providers | Proxy |
+| `anthropic` | Proxy only for `sk-ant-oat*` or JSON configuration keys |
+| `openai`, `google`, `groq`, `openrouter`, `cerebras`, `xai`, `ollama`, `lmstudio` | Direct |
+
+- `applyProxyIfNeeded()` clones the model and sets `baseUrl` to `proxyUrl + "/?url=" + encodeURIComponent(model.baseUrl)`. It does not mutate the catalog model. `createProxyStreamFn()` reads the proxy URL through the localStorage-first getter and calls `streamSimple(target, ...)`.
+- `createApiKeyResolver()` checks `pi.key.<provider>`, then the backend store, then `POST /api/pi/key`. Race the request against 5s, then give only the server promise a bounded second wait of 8s. Mirror resolved keys to `pi.key.*`.
+- For local provider auth errors, wait for `agent_end` and `waitForIdle()`, then inspect only the last assistant message. `looksLikeAuthError()` matches `401`, `403`, or authorization and key-error text. A match prompts for a key and stores it through `providerKeys`. The pattern is `/\b40[13]\b|unauthorized|forbidden|invalid[ _-]?(api[ _-]? )?key|api key|authentication/i`.
+
+Provider routing detail: plain Gemini chat uses Google's OpenAI-compatible endpoint. Tool turns use native `generateContent` to preserve `thoughtSignature` and avoid a `400` for missing `thought_signature`. See [server.md](server.md) for provider routing on the default server path.
+
+## Server tools bridge
+
+`fetchPiServerTools()` in `src/pi-tools.ts` fetches `GET /api/exec/tools` once at boot, with an 8s timeout and caching. Each tool's `execute()` posts `{tool, params, stream}` to `/api/exec/tool` and forwards the client abort signal.
+
+| Response | Client behavior |
+|---|---|
+| Streaming NDJSON, such as bash | Buffer partial lines across chunks. Send `{type:"partial"}` to `onUpdate(partialResult)` and return `{type:"result"}` as the final result. End-of-stream without a result returns an `isError` result. |
+| Non-stream JSON | Normalize to `{content:[{type:"text",text}]}`. |
+
+See [server.md](server.md) for the exec bridge and [terminal.md](terminal.md) for its terminal consumer.
+
+## Message conversion and browser fallbacks
+
+- **`src/llm.ts`:** `defaultConvertToLlm()` is vendored because the upstream helper is module-private. Keep only `user`, `assistant`, and `toolResult`; tool results must survive so the model sees tool errors. `customConvertToLlm()` first converts `system-notification` to a user message wrapped in `<system>...</system>`.
+- **`src/id.ts`:** `makeId()` prefers `crypto.randomUUID()`. Fall back to an RFC 4122 v4 UUID using `getRandomValues()` on plain-HTTP LAN origins, where `randomUUID()` is unavailable. `copyText()` prefers the async Clipboard API and falls back to a hidden textarea with `execCommand("copy")`.
+
+## Markdown and XSS protection
+
+`src/ui/markdown.ts` uses marked with GFM and line breaks enabled.
+
+- The custom `code` renderer takes only the first fence info token and validates it against `/^[a-zA-Z0-9_+#.-]+$/`. Run highlight.js only for a registered language and input up to 20KB to bound ReDoS risk. Otherwise use `escapeHtml()`.
+- DOMPurify forbids `style`, `id`, and `name` to block inline styles and DOM clobbering. The `afterSanitizeAttributes` hook sets `target="_blank"` and `rel="noopener noreferrer nofollow"` on links.
+- Rendering returns escaped source on failure instead of throwing.
+
+## Diagnostics
+
+- **`src/diag.ts`:** Keep a 2000-entry ring buffer with weighted log levels and trace IDs. Set the level through `?log=` or the panel and persist it under `pi.logLevel`. Always mirror warnings and errors to the console. Parse `buildId` from the script tag.
+- **`src/ui/diag-panel.tsx`:** Open the diagnostics drawer from its floating button and filter warnings or errors. **Copy Diagnostics** includes client data and the server snapshot from `/api/debug/state`.

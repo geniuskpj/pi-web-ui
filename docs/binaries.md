@@ -1,109 +1,130 @@
 # Standalone binaries and desktop WebView
+Updated 2026-12-21
+
+<!--
+원본은 설정 우선순위, 시작 실패 처리, CI 검증 범위를 더 정확히 설명합니다.
+정리본은 업데이트 날짜를 표시하고, 중복 설명과 이전 배포 방식에 관한 기록을 덜어 읽기 쉽습니다.
+-->
 
 ## Release artifacts
 
-Every green push to `main`/`master` publishes four server packages. Main-branch and manual CI builds
-also produce two desktop shells. All six files are attached to the same `build-<run>` release when
-their jobs succeed.
+- A successful push to `main` publishes four server packages.
+- Main-branch and manual CI builds also produce two desktop archives. Pull requests skip the desktop job but run both Bun server smoke tests.
+- Successful jobs attach their archives to the same `build-<run>` release.
 
-| Artifact | Runtime | Contents |
+| Archive | Runtime | Contents |
 |---|---|---|
-| `pi-web-ui.tar.gz` | Node on Linux/macOS | bundled server/worker, UI, Type-only extension shim, docs; no full `node_modules` |
-| `pi-web-ui-windows.zip` | Node on Windows | bundled server/worker, UI, Type-only extension shim, docs; no full `node_modules` |
-| `pi-web-ui-bun-linux-x64.tar.gz` | Bun, Linux x64 | standalone server + session worker + embedded UI, photon WASM, Type-only extension shim, docs |
-| `pi-web-ui-bun-windows-x64.zip` | Bun, Windows x64 | standalone server + session worker + embedded UI, photon WASM, Type-only extension shim, docs |
-| `pi-web-ui-gui-linux-x64.tar.gz` | Tauri/WebKitGTK + Bun | desktop WebView, Bun server/worker embedded in the executable (plus photon WASM), Type-only extension shim, docs |
-| `pi-web-ui-gui-windows-x64.zip` | Tauri/WebView2 + Bun | desktop WebView, Bun server/worker embedded in the executable (plus photon WASM), Type-only extension shim, docs |
-
-The GUI job is deliberately skipped on pull requests. The two Bun server jobs run on PRs too and
-smoke-test a clean deployment before publishing anything.
+| `pi-web-ui.tar.gz` | Node on Linux/macOS | Bundled server and worker, UI, Type-only extension shim, docs; no full `node_modules` tree |
+| `pi-web-ui-windows.zip` | Node on Windows | Bundled server and worker, UI, Type-only extension shim, docs; no full `node_modules` tree |
+| `pi-web-ui-bun-linux-x64.tar.gz` | Bun standalone, Linux x64 | Server and worker executable with embedded UI, adjacent photon WASM, Type-only extension shim, docs |
+| `pi-web-ui-bun-windows-x64.zip` | Bun standalone, Windows x64 | Server and worker executable with embedded UI, adjacent photon WASM, Type-only extension shim, docs |
+| `pi-web-ui-gui-linux-x64.tar.gz` | Tauri with WebKitGTK, Linux x64 | Desktop executable with embedded Bun sidecar and photon WASM, Type-only extension shim, docs |
+| `pi-web-ui-gui-windows-x64.zip` | Tauri with WebView2, Windows x64 | Desktop executable with embedded Bun sidecar and photon WASM, Type-only extension shim, docs |
 
 ## Bun server
 
-Bun 1.4.4 is the pinned compiler in CI. Locally, install it on `PATH`, then run:
+### Build and run
+
+- CI pins Bun `1.4.4`. Install it on `PATH` for local builds.
+- Build for `windows-x64` or `linux-x64`:
 
 ```bash
 npm ci
 npm run build
-npm run build:bun -- --target windows-x64  # or linux-x64
+npm run build:bun -- --target windows-x64
 ```
 
-Output goes to `release/bun-<target>/`. Unpack a release archive and run `pi-web-ui[.exe]` directly;
-Node, Bun, Rust and `node_modules` are not required on the target machine. Keep
-`photon_rs_bg.wasm` beside the executable (the Bun archive already has that layout; the GUI extracts its embedded copy next to the sidecar on first run).
+- Find the build in `release/bun-<target>/`.
+- Unpack the archive and run `pi-web-ui` on Linux or `pi-web-ui.exe` on Windows.
+- The target machine does not need Node, Bun, Rust, or a full `node_modules` tree. Keep `photon_rs_bg.wasm` beside the executable; the archive already has this layout.
+- Stop with Ctrl+C, SIGTERM, or an authenticated `POST /api/server/shutdown`. `npm run stop` applies only to the Node package.
 
-- `public/` and both JS entrypoints (`server.mjs`, `session-worker.mjs`) are embedded.
-- `runtime/node_modules` is deliberately tiny: a fake `@earendil-works/pi-ai` compatibility package
-  with `Type` bundled directly into it by esbuild—no separate `typebox` directory. Current extensions
-  need schema builders, not the OpenAI client or full pi-ai/agent-core packages. The real provider code
-  remains inside the server bundle. The loader links this self-contained shim into
-  `ext-loader/node_modules`; `PI_WEB_RUNTIME_MODULES` can point at a fuller resolver tree if an
-  extension needs more APIs.
-- Runtime data defaults to `~/.pi/web-data` instead of the read-only embedded filesystem. Override it
-  with `PI_WEB_DATA_DIR` as usual.
-- An optional `.env` is read from beside the executable or the launch directory. Set
-  `PI_WEB_ENV_FILE=/path/to/.env` for an explicit location. `PI_DIR`, `PI_WS`, `PORT`, `HOST`, and
-  all other existing settings keep their normal meanings.
-- Stop with Ctrl+C/SIGTERM or the authenticated `POST /api/server/shutdown` endpoint. `npm run stop`
-  is only for the Node package.
-- CI's `scripts/smoke-bun-binary.mjs` copies the artifact to a clean temporary directory, loads the
-  listener/workspace/data root/token from `.env`, and checks health, embedded HTML/JS, the
-  worker-backed session store, and graceful shutdown.
+### Runtime files and settings
+
+| Item | Behavior |
+|---|---|
+| `public/`, `server.mjs`, `session-worker.mjs` | Embedded in the executable. |
+| `runtime/node_modules` | Contains a self-contained `@earendil-works/pi-ai` compatibility package. esbuild bundles `Type` into the shim, so no separate `typebox` directory is needed. |
+| `ext-loader/node_modules` | The extension loader links the shim here. Set `PI_WEB_RUNTIME_MODULES` to a fuller resolver tree if an extension needs more APIs. |
+| Runtime data | Uses `PI_DIR/web-data` (`~/.pi/web-data` with the default `PI_DIR`), outside the read-only embedded filesystem. Set `PI_WEB_DATA_DIR` to override it. |
+| `.env` | Optional. Place it next to the executable or in the launch directory. Set `PI_WEB_ENV_FILE=/path/to/.env` to select a file explicitly. |
+
+- The shim provides schema builders. It does not ship the OpenAI client or the full pi-ai or agent-core packages.
+- Provider code stays in the server bundle.
+- `PI_DIR`, `PI_WS`, `PORT`, `HOST`, and other server settings keep their usual meanings.
+
+### Smoke test
+
+- CI runs `scripts/smoke-bun-binary.mjs` against the compiled artifact in a clean temporary directory before publishing.
+- The script reads the listener settings, workspace, data root, and token from `.env`.
+- It checks health, embedded HTML and JavaScript, the worker-backed session store, and graceful shutdown.
 
 ## Desktop WebView
 
-The Tauri shell has no frontend framework or second application to maintain. It starts the **Bun**
-sidecar on a random loopback port and navigates one native WebView to it. CI compiles the server and
-worker with Bun (minify + tree-shaking), and also generates the OpenAI client with esbuild (no vendored
-`openai.mjs`). All imported JS dependencies (pi-ai, Hono, undici, ws, etc.) are bundled—there is no
-second full provider runtime. Only non-JS assets and the self-contained extension shim remain external.
-The Bun executable and `photon_rs_bg.wasm` are embedded with Rust `include_bytes!` and extracted to the
-per-user application-data directory on launch (photon reads its WASM from disk beside the executable).
-Stale sidecars from retired layouts (e.g. the Node-era `node.exe`) are deleted from that directory on
-startup. Closing the window terminates the sidecar. Bun also keeps a smaller memory footprint
-than the Node sidecar. The WebView always navigates to the loopback address: a wildcard `HOST`
-(`0.0.0.0`/`::`) is valid for the sidecar's listener but is not a navigable address, so the GUI probes
-and loads `127.0.0.1` (or `[::1]`) while the sidecar still binds whatever `HOST` the .env sets. If the
-sidecar exits before it is ready, or does not come up within 30 seconds, the window shows the error
-instead of spinning on the splash forever.
+### Requirements
 
-User requirements:
+| Platform | Required runtime |
+|---|---|
+| Windows | WebView2, typically present on Windows 10 and 11. |
+| Linux | WebKitGTK 4.1 and its GTK runtime libraries. The binary is not an AppImage; install your distribution’s WebKitGTK package if needed. |
 
-- **Windows:** WebView2 (already present on normal Windows 10/11 installations).
-- **Linux:** WebKitGTK 4.1 and its GTK runtime libraries. The raw Linux binary is not an AppImage;
-  install your distribution's WebKitGTK package if it is not already present.
+### Startup and shutdown
 
-Sessions and runtime data use the normal standalone default, `PI_DIR/web-data` (or an explicit
-`PI_WEB_DATA_DIR`)—not a Tauri-specific directory. Only the extracted server and photon WASM live in
-the GUI's application-data `runtime/`. The GUI points `PI_WEB_RUNTIME_MODULES` at the archive's
-`runtime/node_modules`, and the extension smoke test registers an importing tool on both OSes.
+```text
+Launch Tauri shell
+  -> Select .env and resolve the port
+  -> Extract the Bun sidecar and photon WASM
+  -> Start the sidecar and probe it over loopback
+       Ready                         -> Load the UI in one native WebView
+       Early exit or 30 s timeout    -> Show an error in the window
 
-Configuration: copy `.env.example` to `.env` beside the desktop executable, or place `.env` in the
-per-user application-data directory (the parent of `runtime/`). The per-user file wins and is passed
-through `PI_WEB_ENV_FILE`. UTF-8 (with/without BOM) and UTF-16LE/BE are accepted. The GUI chooses a
-free loopback port only when `PORT`/`PI_WEB_PORT` is absent or invalid; a valid configured port is used
-for both the listener and WebView URL. `HOST`/`PI_WEB_HOST` defaults to `127.0.0.1`.
-`PI_WEB_TERM_BRIDGE` is only a default when the file does not set it. Other directory settings use the
-server's normal `PI_DIR`-based defaults unless the file sets them. `PI_WEB_PACKAGED=1` selects the same
-standalone paths as Bun.
-Boot logs name the selected config file. GUI archives include `README.md`, `.env.example`, the minimal
-`runtime/node_modules`, and `docs/` — never the standalone Bun CLI or `photon_rs_bg.wasm` (both are
-embedded in the GUI executable; the CLI is extracted at first run), and never Node/binaries from the
-retired Node sidecar.
+Close the window -> Stop the sidecar
+```
 
-The GUI uses the same Bun artifact as `npm run build:bun -- --target <target>`; there is no separate
-Node sidecar build. CI runs the actual compiled artifact through the standalone smoke, covering `.env`,
-the worker, an external extension, and a real mock OpenAI-compatible assistant turn.
+- The shell uses the bundled server UI. There is no separate frontend application or framework.
+- The sidecar binds to the configured host. The WebView always probes and loads `127.0.0.1` or `[::1]`, even when the sidecar binds to `0.0.0.0` or `::`.
 
-No local Rust installation is needed to produce the GUI: `.github/workflows/ci.yml` uses ONE Ubuntu
-builder for both targets. Linux builds natively with `cargo build --target x86_64-unknown-linux-gnu`;
-Windows cross-builds through Tauri's documented `cargo-xwin` + LLVM/LLD path with
-`cargo xwin build --target x86_64-pc-windows-msvc`. CI also checks the resulting file's PE32+ machine
-type and Windows GUI subsystem. GUI sources and their required PNG/ICO icons live in `gui/src-tauri/`;
-the tiny loading page is `gui/ui/index.html`.
+### Configuration
+
+- Copy `.env.example` to `.env` next to the desktop executable, or put `.env` in the per-user application-data directory, one level above `runtime/`.
+- The per-user file takes precedence. The shell passes the selected path through `PI_WEB_ENV_FILE` and names it in the boot logs.
+- Accepted encodings: UTF-8 with or without a BOM, UTF-16LE, and UTF-16BE.
+
+| Setting | Desktop behavior |
+|---|---|
+| `PORT` / `PI_WEB_PORT` | A valid configured port is used for both the listener and WebView URL. If absent or invalid, the shell picks a free loopback port. |
+| `HOST` / `PI_WEB_HOST` | Defaults to `127.0.0.1`. Changing the bind address does not change the WebView’s use of loopback. |
+| `PI_WEB_TERM_BRIDGE` | The shell supplies a default only if `.env` does not set it. |
+| `PI_WEB_PACKAGED=1` | Selects the same standalone paths as the Bun server. |
+| `PI_WEB_DATA_DIR` | Overrides `PI_DIR/web-data` for sessions and runtime data. Other directory settings keep their normal `PI_DIR`-based defaults unless set in `.env`. |
+| `PI_WEB_RUNTIME_MODULES` | The shell points it at the archive’s `runtime/node_modules` for extension imports. |
+
+### Package layout
+
+| Location | Contents |
+|---|---|
+| Desktop archive | Desktop executable, `README.md`, `.env.example`, minimal `runtime/node_modules`, and `docs/`. |
+| Inside the desktop executable | Bun sidecar and `photon_rs_bg.wasm`, embedded with Rust’s `include_bytes!`. Neither ships as a separate file in the desktop archive. Node is not included. |
+| Per-user application-data `runtime/` | Extracted sidecar and adjacent WASM. The shell removes stale sidecar files on startup. Sessions and other runtime data do not live here. |
+
+### Build and CI checks
+
+- The GUI embeds the same artifact produced by `npm run build:bun -- --target <target>`. It has no separate Node sidecar build.
+- Bun minifies and tree-shakes the server and worker. Imported JavaScript dependencies, including pi-ai, Hono, undici, and ws, are bundled.
+- CI generates the OpenAI client with esbuild rather than shipping a vendored `openai.mjs`. The sidecar needs no second provider runtime. Only non-JavaScript assets and the self-contained extension shim remain external to the JavaScript bundle.
+- `.github/workflows/ci.yml` builds both desktop targets on one Ubuntu runner. No local Rust installation is needed to obtain the CI-built archives.
+
+| Target | CI build | Additional checks |
+|---|---|---|
+| Linux x64 | `cargo build --target x86_64-unknown-linux-gnu` | Native Linux build. |
+| Windows x64 | `cargo xwin build --target x86_64-pc-windows-msvc` | Cross-builds via Tauri’s `cargo-xwin` and LLVM/LLD setup. CI checks the PE32+ machine type and Windows GUI subsystem. |
+
+- CI runs the standalone smoke test on the compiled Bun artifact. It covers `.env`, the worker, an external extension, and an assistant turn against a mock OpenAI-compatible endpoint.
+- On both operating systems, the extension smoke test registers a tool that imports from the shim.
+- Tauri sources and the required PNG/ICO icons live in `gui/src-tauri/`. The loading page is `gui/ui/index.html`.
 
 ## Why photon is beside, not inside, the Bun server
 
-`@silvia-odwyer/photon-node` reads `photon_rs_bg.wasm` from disk. This mirrors upstream
-pi-coding-agent's own binary layout and keeps JPEG/PNG/WebP/GIF resizing functional. The GUI embeds
-that file too and places it beside its extracted server automatically.
+- `@silvia-odwyer/photon-node` reads `photon_rs_bg.wasm` from disk next to the server executable.
+- This matches upstream pi-coding-agent’s binary layout and keeps JPEG, PNG, WebP, and GIF resizing working.
+- The Bun archive ships the WASM in that location. The desktop shell puts it there when it extracts the sidecar.

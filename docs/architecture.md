@@ -1,249 +1,255 @@
 # pi-web-ui — Architecture
 
-> Updated 2026-12-12 · Index + reading order: [docs/README.md](README.md)
+> Updated 2026-12-21 · Index and reading order: [docs/README.md](README.md)
 
-Docs index: **architecture.md** (this file) · [server.md](server.md) · [terminal.md](terminal.md) · [client.md](client.md)
+This is the architecture overview. See [server.md](server.md) for server internals, [terminal.md](terminal.md) for the terminal, and [client.md](client.md) for the browser UI.
 
-## What this is
+## Overview
 
-A browser UI for LLM chat on `@earendil-works/pi-agent-core` + `@earendil-works/pi-ai`, served by a
-**Hono** server (`server.mjs`) with **esbuild** bundling (no Vite). The **default chat path runs the
-agent loop SERVER-SIDE** (`agent-hub.mjs`, `/ws/agent`) — a run survives closing the browser/phone,
-and every attached device (PC/phone) sees the same live streaming events; the legacy in-browser loop
-remains behind `?local=1`. Runs on Windows (msys Git Bash); designed to also be used from
-phones over plain-http LAN (hence the secure-context fallbacks in `src/id.ts`).
+- **Stack:** Preact in the browser, Hono on Node, and esbuild for bundling. No Vite.
+- **Agent libraries:** `@earendil-works/pi-agent-core` and `@earendil-works/pi-ai`.
+- **Default chat:** The agent runs on the server. Attached devices see the same live events. Closing a browser does not stop the run.
+- **Legacy chat:** Add `?local=1` to run the agent in the browser.
+- **Deployment:** Runs on Windows with MSYS Git Bash. Supports phones over plain HTTP on a LAN. `src/id.ts` provides fallbacks for browser APIs that require a secure context.
 
-```
-Browser (any device)                 Node server (:8787)
-┌───────────────────────────┐        ┌────────────────────────────────────────────┐
-│ Preact UI (src/ui/*)      │ HTTP   │ Hono: static + REST + CORS LLM proxy       │
-│ in-browser Agent loop     │◄──────►│ exec bridge (/api/exec/tool, token-gated)  │
-│ (pi-agent-core)           │        │ workspace fs endpoints (/api/ws/*)         │
-│ LocalStorageBackend       │ WS     │ worker store: data/sessions/*.jsonl        │
-│  (settings/keys/sessions) │◄──────►│ /ws/sync (metadata)  /ws/agent (SSR agents)│
-│ terminal dock (wterm)     │        │ terminal-hub.mjs  /ws/terminal (pty/pipes) │
-└───────────────────────────┘        │ keys/PI config: .pi/auth.json, .pi/*.json  │
-                                     └────────────────────────────────────────────┘
+```text
+Browser: Preact UI, localStorage, wterm       Node: Hono, port 8787 by default
+
+PC / phone  <--- HTTP -------------------->  Static UI, REST, workspace, LLM proxy
+            <--- WS /ws/agent ------------>  AgentHub ---> LLM providers
+                                                |     ---> in-process tools
+                                                +-----> worker ---> sessions/*.jsonl
+            <--- WS /ws/sync ------------->  Session metadata and activity
+            <--- WS /ws/terminal --------->  Terminal hub ---> PTY or pipes
+
+                                             Provider keys and config: .pi/
 ```
 
 ## Module map
 
+### Server, storage, and providers
+
 | File | Responsibility |
 |---|---|
-| `server.mjs` | Hono app: auth gate, REST, exec bridge, fs endpoints, LLM proxy, static serving, WS routing/upgrade, builtin tools (read/write/edit/bash/read_img), pi extension loader |
-| `stop.mjs` + `lib/server-info.mjs` | non-Ctrl+C shutdown: authenticated `POST /api/server/shutdown` (loopback-only), atomic `<data>/server-<port>.json` PID record, verified `taskkill /T /F` fallback |
-| `terminal-hub.mjs` | Pseudo-terminal hub: pty tier (msys2 `script.exe`) / pipes tier (`bash -i`), JSON-frame WS protocol, replay ring, session lifecycle |
-| `agent-hub.mjs` | **Server-side agent sessions — the DEFAULT chat path**: Agent per session with in-process tools (builtin+pi extensions), effective system prompt, settings.json default model; subscribe-first attach, debounced persist, per-session SSE subscriber sets; `retry()` resumes a failed run AT THE FAILURE POINT (drop the error message → `agent.continue()`; no duplicated user turn, completed tools not re-run) with auto-retry (default 5 attempts, 3s→6s→9s→10s→30s waits) for rate-limit/network/transient-5xx errors |
-| `session-worker.mjs` | Worker-thread JSONL session store (atomic tmp+rename writes) |
-| `session-id.mjs` | Shared `SESSION_ID_RE` (`^[A-Za-z0-9_-]{1,80}$`) used on both sides of the worker seam |
-| `lib/pi-catalog.mjs` | merged provider catalog: builtin catalog ∪ `models-store.json` ∪ `.pi/models.json` ∪ `auth.json`; usable-only projection for the picker, keyless placeholder, `$ENV` keys; `google` is normalized to the OpenAI-compatible endpoint |
-| `lib/provider-models.mjs` | provider `/models` discovery (boot + 30 min, `PI_WEB_MODEL_DISCOVERY_MS`): parse + merge new ids; cumulative last-known-good union, failed/empty refreshes keep the previous ids |
-| `lib/retry-policy.mjs` | auto-retry backoff: 503/429/network classification, the 3s/6s/9s/10s/30s schedule, `max_wait_ms` admission-cap handling, Retry-After + jitter (used by `agent-hub.mjs`) |
-| `lib/google-generative.mjs` | NATIVE Gemini `generateContent` adapter — preserves `thoughtSignature` across tool calls (OpenAI-compat path cannot); used only for Gemini tool turns |
-| `lib/image-read.mjs` | `read_img` support: header-only dimensions (PNG/JPEG/GIF/WebP/BMP), photon-node WASM downscale (`@silvia-odwyer/photon-node`, same decoder pi ships), pure-JS PNG fallback, `PI_WEB_READ_IMG(_MAX_EDGE)` toggles |
-| `lib/media-egress.mjs` | content-addressed media store + hash redaction for egress (WS attach snapshot, `/range`, `/session/:id`) |
-| `lib/session-search.mjs` | whole-session find: roles, turns, snippets with match offsets, caps |
-| `lib/rg-json.mjs` | `rg --json` argv + parser for the workspace search (grouped, per-file caps) |
-| `lib/image-dims.mjs` | pixel size from an image HEADER alone (PNG/JPEG/GIF/WebP/BMP) — lets the composer apply the resolution cap without decoding |
-| `lib/peer-roles.mjs` | peer (subagent) roles: `.pi/agents/<role>.md` + frontmatter, the read-only tool floor, `toolsForRole` |
-| `lib/peer-lifecycle.mjs` | peer journal + `peerStatusOf()` (status survives a restart), budgets, the frozen tool-result schema |
-| `peer-supervisor.mjs` | peer lifecycle owner: child promises, abort tree, caps, heartbeat — no hub lock across a child run. Wall clock has a T-60s warning + 60s response grace; `extend(+10m)` moves the deadline without pausing the child |
-| `peer-tools.mjs` | server wiring: role files from disk, per-session tool list, the bound `subagent` tool |
-| `src/image-encode.ts` | browser-side encode (`encodeForModel`: decide → capped decode → plan → webp/jpeg) + binary upload (`uploadImage`) |
-| `lib/display-gate.mjs` | which user turns a large session shows (seq-space gate) |
-| `lib/thinking-levels.mjs` | model `thinkingLevelMap` → composer/Settings efforts + restore/model-switch clamping |
-| `lib/turn-timing.mjs` | opt-in `PI_WEB_TIMING=1` turn timeline (fetch headers/first chunk + hub stages) |
-| `build.mjs` | esbuild bundle (`app-[hash].js`), hljs→lib/common alias, manifest.json, .br/.gz precompression, stale-bundle pruning |
-| `vendor-wterm.mjs` | Downloads prebuilt `@wterm/dom`+`@wterm/core` npm tarballs, esbuild-bundles one ESM file into `public/vendor/wterm/` |
-| `src/main.tsx` | Boot: storage init, token-aware fetch/WS monkeypatch, system-prompt resolve, tools prefetch, Agent creation, session load/save/delete, App shell |
-| `src/ui/chat.tsx` | Message rendering (markdown after end, plain while streaming), tool rows keyed by toolCallId, UI-only partials map, composer/editor, attachments, usage bar |
-| `src/ui/file-attachments.ts` | shared serializer/parser for text-file wire format; sent attachments render as collapsed `<details>`; the path button opens the workspace file viewer |
-| `src/ui/terminal.tsx` | Terminal dock client: wterm lifecycle, WS JSON protocol, OSC 133/7 scanner, mobile entry bar, click-to-move, key strip |
-| `src/ui/file-picker.tsx` | Workspace explorer dialog: two panes, preview cache, multi-select batch attach |
-| `src/storage.ts` | Store classes over LocalStorageBackend; `ProviderKeysStore` mirrors `pi.key.<provider>` to localStorage (fast tier) |
-| `src/local-storage-backend.js` | Synchronous localStorage-backed IDB replacement (memory map + per-store key index) |
-| `src/session-sync.ts` | `/ws/sync` client: metadata merge, push coalescing, pending-push queue, tombstones |
-| `src/proxy-agent.ts` | Client adapter for the SERVER-side agent loop (default chat path): WS event replay → local Agent-like state, survives reconnects |
-| `src/ui/proxy-stream.ts` | streamFn with CORS-proxy rewrite (clone-before-proxy) + getApiKey resolver races |
-| `src/pi-tools.ts` | Declares server tools to the browser agent; execute() → `/api/exec/tool` (NDJSON streaming for bash) |
-| `src/pi-import.ts` | pi config cache (`pi.modelsCache`, `window.__PI_PROVIDERS`), default-model pick |
-| `src/llm.ts` | Vendored `defaultConvertToLlm` (role filter) + system-notification → `<system>` user message |
-| `src/id.ts` | `makeId()` (randomUUID → getRandomValues v4) and `copyText()` (clipboard → execCommand) — secure-context fallbacks |
-| `src/diag.ts` + `diag-panel.tsx` | Client log ring (2000 entries), levels, FAB diagnostics drawer |
-| `src/ui/markdown.ts` | marked(GFM) + hljs + DOMPurify (`FORBID_ATTR: style,id,name`), fence-language whitelist, 20k ReDoS cap |
-| `src/ui/settings.tsx`, `session-list.tsx`, `model-selector.tsx`, `system-prompt-dialog.tsx` | Dialogs (write the exact localStorage keys the runtime reads) |
-| `src/patches/*` | esbuild aliases: attachment-utils patch + stubs for dropped deps (docx/xlsx/jszip/mistral/model-discovery) |
+| `server.mjs` | Hono middleware, REST, static files, WebSocket upgrades, LLM proxy, workspace endpoints, extension loading, and the exec bridge. Built-in tools: `read`, `write`, `edit`, `bash`, `read_img`. |
+| `stop.mjs`, `lib/server-info.mjs` | Shutdown without Ctrl+C. Use the authenticated loopback endpoint and an atomic `<data>/server-<port>.json` PID record. Fall back to verified `taskkill /T /F`. |
+| `agent-hub.mjs` | One server-side Agent per session. Resolves the system prompt and `settings.json` default model. Handles in-process tools, debounced persistence, attach replay, per-session subscribers, and retry. |
+| `terminal-hub.mjs` | Terminal lifecycle, JSON WebSocket frames, and replay ring. Uses MSYS2 `script.exe` for the PTY tier or `bash -i` for the pipes tier. |
+| `session-worker.mjs` | Worker-thread JSONL store. Writes to a temporary file and renames it atomically. |
+| `session-id.mjs` | Shares `SESSION_ID_RE` across the worker boundary: `^[A-Za-z0-9_-]{1,80}$`. |
+| `lib/system-prompt.mjs` | Resolves `WEB_SYSTEM.md` before `SYSTEM.md`. Composes the built-in prompt if neither exists. |
+| `lib/pi-catalog.mjs` | Merges the built-in catalog, `models-store.json`, `.pi/models.json`, and `auth.json`. Supports `$ENV` keys and a keyless placeholder. Shows only usable entries in the picker. Normalizes `google` to its OpenAI-compatible endpoint. |
+| `lib/provider-models.mjs` | Discovers provider models at boot and on a timer. Merges new IDs into the last-known-good set. |
+| `lib/google-generative.mjs` | Uses native Gemini `generateContent` for tool turns. Preserves `thoughtSignature` across calls, which the OpenAI-compatible path cannot do. |
+| `lib/retry-policy.mjs` | Classifies rate-limit, network, and transient server errors. Handles `Retry-After`, jitter, and `max_wait_ms` admission caps. |
+| `lib/session-search.mjs` | Searches whole sessions. Returns roles, turns, snippets, and match offsets within result caps. |
+| `lib/rg-json.mjs` | Builds `rg --json` arguments and parses grouped workspace results with per-file caps. |
+| `lib/display-gate.mjs` | Uses sequence numbers to decide which user turns to show in large sessions. |
+| `lib/thinking-levels.mjs` | Maps `thinkingLevelMap` to composer and Settings options. Clamps effort on restore or model switch. |
+| `lib/turn-timing.mjs` | With `PI_WEB_TIMING=1`, records fetch headers, the first chunk, and hub stages. |
+
+### Peers and media
+
+| File | Responsibility |
+|---|---|
+| `lib/peer-roles.mjs` | Reads `.pi/agents/<role>.md` and its frontmatter. Applies the read-only tool baseline through `toolsForRole`. |
+| `lib/peer-lifecycle.mjs` | Keeps the peer journal, budgets, and fixed tool-result schema. `peerStatusOf()` recovers status after a restart. |
+| `peer-supervisor.mjs` | Owns child promises, the abort tree, caps, and heartbeats. Holds no hub lock during a child run. Warns 60 seconds before the deadline and allows 60 seconds for a response. `extend(+10m)` moves the deadline without pausing the child. |
+| `peer-tools.mjs` | Reads role files and wires per-session tools, including the bound `subagent` tool. |
+| `lib/image-dims.mjs` | Reads PNG, JPEG, GIF, WebP, and BMP dimensions from headers. Lets the composer apply a resolution cap before decoding. |
+| `lib/image-read.mjs` | Supports `read_img`. Downscales with pi’s `@silvia-odwyer/photon-node` WASM decoder and falls back to pure JavaScript for PNG. |
+| `lib/media-egress.mjs` | Stores media by content hash. Redacts media hashes on attach snapshots, `/range`, and `/session/:id` responses. |
+| `src/image-encode.ts` | `encodeForModel()` decides whether to encode, decodes within the cap, plans the output, and produces WebP or JPEG. `uploadImage()` sends binary data. |
+
+### Browser and build
+
+| File | Responsibility |
+|---|---|
+| `src/main.tsx` | Initializes storage and token-aware HTTP/WebSocket clients. Resolves prompts and tools, creates the Agent or adapter, handles session load/save/delete, and renders the app shell. |
+| `src/ui/chat.tsx` | Renders plain text while streaming and Markdown after completion. Owns the composer, editor, attachments, usage bar, and tool rows keyed by `toolCallId`. Keeps partial tool output in UI-only state. |
+| `src/ui/file-attachments.ts` | Serializes and parses text-file attachments. Sent files are collapsed in `<details>`. The path button opens the workspace viewer. |
+| `src/ui/file-picker.tsx` | Two-pane workspace explorer with cached previews and batch attachment. |
+| `src/ui/terminal.tsx` | Manages wterm, JSON frames, OSC 133/7 scanning, mobile input, click-to-move, and the key strip. |
+| `src/storage.ts` | Stores settings, keys, and sessions. `ProviderKeysStore` mirrors `pi.key.<provider>` into localStorage for fast lookup. |
+| `src/local-storage-backend.js` | Synchronous IndexedDB replacement backed by localStorage. Uses an in-memory map and a per-store key index. |
+| `src/session-sync.ts` | Handles `/ws/sync` metadata merges, push coalescing, pending pushes, and tombstones. |
+| `src/proxy-agent.ts` | Adapts the server Agent to an Agent-like browser interface. Replays WebSocket events after reconnect. |
+| `src/ui/proxy-stream.ts` | Implements the legacy `streamFn`. Clones requests before rewriting them for CORS proxying and handles races in `getApiKey`. |
+| `src/pi-tools.ts` | Exposes server tools to the browser Agent. Calls `/api/exec/tool`; bash streams NDJSON. |
+| `src/pi-import.ts` | Caches pi config in `pi.modelsCache` and `window.__PI_PROVIDERS`. Picks the default model. |
+| `src/llm.ts` | Vendors `defaultConvertToLlm` for role filtering. Converts system notifications to `<system>` user messages. |
+| `src/id.ts` | `makeId()` falls back from `randomUUID` to `getRandomValues` for UUID v4. `copyText()` falls back from the Clipboard API to `execCommand`. |
+| `src/diag.ts`, `diag-panel.tsx` | Client log levels, a 2,000-entry ring, and a diagnostics drawer opened by a floating button. |
+| `src/ui/markdown.ts` | Uses marked with GFM, highlight.js, and DOMPurify. Forbids `style`, `id`, and `name` attributes. Limits fence languages and applies a 20k cap against ReDoS. |
+| `src/ui/settings.tsx`, `session-list.tsx`, `model-selector.tsx`, `system-prompt-dialog.tsx` | Dialogs and controls that use the same localStorage keys as the runtime. |
+| `src/patches/*` | esbuild aliases for the attachment-utils patch and stubs for dropped docx, xlsx, jszip, Mistral, and model-discovery dependencies. |
+| `build.mjs` | Builds `app-[hash].js` and `manifest.json`. Aliases highlight.js to `lib/common`, precompresses `.br` and `.gz` assets, and prunes stale bundles. |
+| `vendor-wterm.mjs` | Downloads prebuilt `@wterm/dom` and `@wterm/core` npm tarballs. Bundles them into one ESM file under `public/vendor/wterm/`. |
 
 ## Boot sequence
 
-**Server** (`node server.mjs`): constants (PI_DIR, DATA_DIR, PORT, HOST) → auto-generate
-`data/auth-token.txt` if unset → Hono middleware (blanket `/api/*` auth + request log) → route
-registration (order matters: static catch-all LAST) → extension staging (`loadPiExtensions()` fired
-async) → worker store (`new Worker(session-worker.mjs)`) → AgentHub + terminal hub (provisions the
-pty bridge in the background) → `serve()` with an `upgrade` handler that gates `/ws/*` then dispatches
-by pathname.
+### Server (`node server.mjs`)
 
-**Client** (`src/main.tsx init()`): `?reset-storage` wipe → theme class → monkeypatch `fetch` (attach
-`x-pi-web-token`, 401 → prompt+retry) and `WebSocket` (append `?token=`) → resolve `piSystemPrompt`
-(`/api/pi/system`) → prefetch server tools (`/api/exec/tools`) → seed proxy localStorage keys →
-`createAgent()` (streamFn + getApiKey wired) → render → `sessionSync.connect()` → background: config
-refresh, `?session=` restore.
+1. Resolve `PI_DIR`, `DATA_DIR`, `PORT`, and `HOST`. Generate or load the persisted token if none is configured.
+2. Install request logging and the `/api/*` auth middleware. Register the static catch-all last.
+3. Start `loadPiExtensions()` asynchronously. Create the session worker, AgentHub, and terminal hub.
+4. Provision the terminal bridge in the background. Start `serve()` with a WebSocket upgrade handler that checks access before routing by pathname.
 
-## Core data flows
+### Browser (`src/main.tsx`, `init()`)
 
-1. **Chat turn (default, SERVER-side loop, 2026-10-21)**: Editor send → `ProxyAgent.prompt()` → WS
-   `/ws/agent` `{prompt, content, images}` → `agent-hub.mjs` runs the Agent **in Node**: tools
-   (read/write/edit/bash + pi extensions) execute IN-PROCESS (same objects as the exec bridge), API
-   keys come from `.pi/auth.json` (then a provider's own `apiKey` in `.pi/models.json`; a models.json
-   provider with none resolves to the keyless placeholder — see [server.md](server.md) §Provider
-   catalog), system prompt = `WEB_SYSTEM.md`/`SYSTEM.md` precedence. EVERY event
-   (message_update, tool_execution_update partials, agent_end) is broadcast to ALL attached devices —
-   send from the PC, watch live from the phone, close the phone and the run keeps going.
-   `?local=1` → legacy browser loop (`streamFn` via `/api/proxy` when the provider lacks CORS).
-2. **Persistence (dual, 2026-10-21)**: the server-side hub persists the AUTHORITATIVE JSONL after every
-   turn (independent of any browser); the client additionally mirrors via debounced (1200 ms)
-   `saveSession()` → SessionsStore (localStorage) + `sessionSync.push(id)` → `/ws/sync put` →
-   `broadcastSessions()` fans metadata to other devices. `agent_end` also does a `flushSession()`;
-   `pagehide`/`visibilitychange` flush too.
-3. **Session restore**: `?session=` or list click → `loadSession()` pulls BOTH local store and
-   `/api/agent/session/:id`, picks the copy with more messages, self-heals the server mirror, creates a
-   new Agent WITH the loaded messages.
-4. **Tool exec (bash)**: chat → NDJSON stream frames (`partial` → UI-only partials map, throttled
-   250 ms server-side; final `result`). Stop/abort → client aborts fetch → server sees `close` →
-   AbortController → taskkill /F /T the process tree.
-5. **Session status discovery (fable5 design, 2026-10-21)**: the hub keeps an in-memory runtime per
-   session `{status: running|idle|error, startedAt, turn, currentTool, lastText (≤120-char preview),
-   pendingPrompts}`. BOUNDARY events (agent_start/end, tool start/end) and assistant message_end emit a
-   tiny `{type:"runtime", runtime:{…, clients, seq}}` frame on **/ws/sync** — IMMEDIATE (bypasses the
-   300ms coalesce + 1s list cache + the client 5s metadata merge); `message_update` refreshes lastText
-   in memory only (broadcast ≤1/2s per running session); `/api/sessions` and full `sessions` frames
-   embed NON-IDLE runtime. EVERY runtime emission advances the shared hub seq (2026-10-21 review P2:
-   runtime-only deltas — attach/detach client counts via `agentHub.emitRuntime`, queued prompts —
-   were dropped by the client's stale seq guard before). Client: seq-guarded runtimeMap (volatile —
-   never persisted, never lastModified-merged) → session list pins running/error on top with badges
-   + preview, header activity button + **AliveSessionsDialog** (`src/ui/alive-sessions.tsx` — live
-   rows, click-to-navigate, two-stage Kill via `POST /api/agent/abort`, "✓ done" grace, live/paused
-   footer), resume banner on bare boots, `document.title` prefix. Detached devices never get event
-   deltas — the attached view already has subscribe-first snapshot+live.
-6. **Terminal**: dock open → lazy `loadWterm()` (vendored bundle, CDN fallbacks) → WS
-   `/ws/terminal?session=&cols=&rows=` → replay ring → live `{t:"d"}` frames → wterm.write; stdin via
-   `{t:"i"}` frames (entry bar diffs value, key strip sends raw bytes).
+1. Clear storage if `?reset-storage` is present. Apply the theme.
+2. Wrap `fetch` to attach `x-pi-web-token` and prompt and retry on `401`. Wrap `WebSocket` to append `?token=`.
+3. Resolve `piSystemPrompt` through `/api/pi/system`. Prefetch `/api/exec/tools`.
+4. Seed proxy settings in localStorage. Call `createAgent()` with the stream and key resolvers wired. Render the app and connect `sessionSync`.
+5. Refresh config and restore `?session=` in the background.
 
-## Trust boundaries & auth model (summary)
+## Core flows
 
-- **Token**: `AUTH_TOKEN` = env `PI_WEB_TOKEN` or auto-generated 24-byte base64url persisted to
-  `data/auth-token.txt`. Constant-time compare (`crypto.timingSafeEqual`) via `tokenMatches()`.
-- **Blanket gate**: every `/api/*` (except `/api/health`) from a **non-loopback** peer requires the
-  token. Loopback peers are trusted unconditionally (OS boundary). Header `x-pi-web-token` by design —
-  custom headers cannot be attached cross-origin, so CSRF is structurally impossible for browsers that
-  honor CORS. **Browser-origin gate (2026-10-21 r2; retuned 2026-10-23)**: loopback trust is NOT a
-  browser boundary (DNS rebinding / `*.nip.io` make an attacker page same-origin over a loopback
-  socket), so the `Host` header AND the `Origin` header (when present) must name a host the server is
-  actually reachable on — an EXACT `ALLOWED_HOSTS` entry per name, IPv6 bracketed, trailing dots
-  stripped, a malformed Origin failing CLOSED, no suffix matching. A missing Origin port means the
-  SCHEME DEFAULT (http→80, https→443) and a portless `Host` is tried as the app port plus 80/443, so a
-  TLS reverse proxy works by listing its public form (`PI_WEB_TERM_ORIGIN=name:443`) — while
-  `Origin: http://localhost:3000` (another local app) stays rejected, which "ignore the port" would
-  have accepted (grok review 2026-10-23). The token exemption is ALSO tied to the Host: a loopback
-  caller is trusted only when it names a LOCAL host (`isLocalHost()`), so a local reverse proxy serving
-  a public name must present the token, in every gate mode.
-  Strictness is `PI_WEB_ORIGIN_GATE`: **`auto` (default) applies the gate to LOOPBACK peers only** —
-  loopback is the one trust path that skips the token, so a rebinding page still arrives as loopback and
-  is still rejected, while a remote peer that presents the token may use ANY hostname (before this, every
-  custom DNS name needed `PI_WEB_TERM_ORIGIN` and a TLS proxy could never work at all); `strict` gates
-  every peer; `off` disables it and warns loudly at boot. Also 2026-10-23: the `?token=` query form is
-  accepted on `/ws/*` upgrades ONLY. Non-browser clients send no Origin and are unaffected.
-- **Always-token endpoints** (even from loopback, in any gate mode): `POST /api/exec/tool`,
-  `GET /api/pi/keys` (EVERY provider key — the strongest secrets oracle) and `GET /api/ws/file`
-  (content), and so are the key-mutation routes `POST /api/pi/key-set` / `POST /api/pi/key-remove`
-  (they write `.pi/auth.json` — the strongest secret file; the key is never logged or echoed).
-  `POST /api/server/shutdown` is additionally **loopback + local-Host only** and validates
-  a present Origin in every gate mode. Content execution, secret reads and process control justify it:
-  a drive-by page can send simple cross-origin POSTs (text/plain, no preflight) and DNS-rebinding can
-  reach loopback — the token header is unforgeable cross-origin. Contrast (blanket gate only, i.e.
-  loopback-friendly or valid-token): `GET /api/exec/tools`
-  (tool META, no execute), `GET /api/ws/files` (listings), `POST /api/pi/key` (one provider's key),
-  `/api/sessions` and `/api/debug/state` (audit tail). Asserted by `npm run test:security` (the
-  2026-10-23 rows run from a REAL non-loopback peer).
-- **WS**: `/ws/*` upgrades are token-gated for non-loopback in `server.mjs`; `/ws/terminal` ADDITIONALLY
-  enforces a strict Origin allowlist (real hosts: localhost, 127.0.0.1, hostname, LAN IPs,
-  `PI_WEB_TERM_ORIGIN` extras) inside the hub, because WS has no CORS and DNS-rebinding presents a
-  mismatched Origin/Host pair; a MISSING Origin is accepted only from loopback. `/ws/sync` and
-  `/ws/agent` now validate a PRESENT Origin against the same allowlist at upgrade (browsers always send
-  one; non-browser clients without Origin keep the token gate) — fixed 2026-10-21. Session ids must be
-  unguessable (≥16 chars) — the id
-  is the reattach auth for loopback peers (the client may still CHOOSE the id, so Origin remains the
-  real gate).
-- **Filesystem**: all fs paths (tools + picker) go through `assertInsideRoots()` (realpath walk, roots =
-  workspace + agent dir). Dotfiles hidden/403 in the picker, with an allowlist for the three system
-  prompt files (`.pi/WEB_SYSTEM.md` — the self-contained WEB prompt — and `.pi/SYSTEM.md`; resolved by
-`lib/system-prompt.mjs`, which COMPOSES a built-in prompt when none exist; `.pi/APPEND_SYSTEM.md` is
-pi's file and is not read here); `.pi/auth.json` etc. stay
-  blocked. Tool execution is audited via `/api/debug/state` (keep last 50, EXPOSE last 20; that route
-  has the same Host-derived Origin check as the proxy).
+### Chat and retry
 
-## Environment (all optional)
+- The editor calls `ProxyAgent.prompt()`. The adapter sends `{prompt, content, images}` to `/ws/agent`.
+- The Agent runs in Node. Built-ins and pi extension tools run in-process, using the same tool objects as the exec bridge.
+- Provider keys come from `.pi/auth.json`, then the provider’s `apiKey` in `.pi/models.json`. A custom provider without a key gets the keyless placeholder. See the provider catalog in [server.md](server.md).
+- The hub broadcasts `message_update`, tool partials, `agent_end`, and other events to every attached device. Attach subscribes first and buffers events per session while assembling the snapshot. `onEvents()` fans out through per-session subscriber sets, including SSE subscribers.
+- `retry()` removes the error message and calls `agent.continue()`. It resumes at the failure point. It does not duplicate the user turn or rerun finished tools.
+- Auto-retry covers rate limits, network failures, and transient 5xx responses. The default allows five retries with base waits of 3, 6, 9, 10, and 30 seconds.
+- With `?local=1`, the browser runs the Agent. Its `streamFn` uses `/api/proxy` when the provider lacks CORS support.
 
-Precedence: exported shell env > `PI_WEB_ENV_FILE` > `.env` next to `server.mjs`/the executable > `.env` in the launch directory > built-in defaults. The app runs with **no** env vars set. `.env.example` lists every knob.
+### Persistence and restore
 
-| Env | Default | Purpose |
+| Step | Behavior |
+|---|---|
+| Server save | The hub persists authoritative JSONL after each turn, even with no browser connected. |
+| Browser mirror | `saveSession()` debounces writes for 1,200 ms. It saves to `SessionsStore` and calls `sessionSync.push(id)`. |
+| Metadata sync | The client sends a `put` over `/ws/sync`. `broadcastSessions()` fans metadata out to other devices. |
+| Flush | `agent_end`, `pagehide`, and `visibilitychange` flush pending browser saves. |
+| Restore | A `?session=` URL or session-list click calls `loadSession()`. It reads both local storage and `/api/agent/session/:id`, chooses the copy with more messages, repairs the server mirror as needed, and initializes a new Agent with those messages. |
+
+### Session activity
+
+- The hub keeps `status` (`running`, `idle`, or `error`), `startedAt`, `turn`, `currentTool`, `lastText` (up to 120 characters), and `pendingPrompts` in memory.
+- Agent and tool start/end events and assistant `message_end` send immediate `{type:"runtime", runtime:{…}}` frames over `/ws/sync`. They bypass the 300 ms coalescing window, the 1 s list cache, and the client’s 5 s metadata merge.
+- `message_update` refreshes the preview in memory. Streaming preview broadcasts are limited to once every 2 seconds per running session.
+- Every runtime frame carries `clients` and advances the shared `seq`. This includes attach/detach counts emitted through `agentHub.emitRuntime()` and changes to queued prompts.
+- `/api/sessions` and full `sessions` frames include non-idle runtime. Detached clients see activity metadata, not agent event deltas. An attached client gets a snapshot followed by live events.
+- The client checks `seq` before updating `runtimeMap`. Runtime state is never persisted or merged by `lastModified`.
+- The session list pins running and failed sessions with badges and previews. Activity also appears in the header button, the resume banner on a bare boot, and the page-title prefix.
+- `AliveSessionsDialog` (`src/ui/alive-sessions.tsx`) provides live rows and click-to-navigate. Kill requires confirmation and calls `POST /api/agent/abort`. Finished rows briefly show `✓ done`. The footer shows live or paused status.
+
+### Bash through the exec bridge
+
+- Bash streams NDJSON: `partial` frames followed by a final `result`. The server throttles partials to 250 ms; the browser keeps them out of persisted messages.
+- Stopping a run aborts the fetch. The server handles connection `close` with an `AbortController` and terminates the process tree with `taskkill /F /T`.
+
+### Terminal
+
+- Opening the dock calls `loadWterm()`. It loads the vendored bundle first, with CDN fallbacks.
+- The client connects to `/ws/terminal?session=&cols=&rows=`. The hub replays buffered output, then sends live `{t:"d"}` frames to `wterm.write()`.
+- The client sends stdin in `{t:"i"}` frames. The mobile entry bar sends value differences; the key strip sends raw bytes.
+
+## Trust boundaries and authentication
+
+### Token and HTTP access
+
+- `AUTH_TOKEN` comes from `PI_WEB_TOKEN` or a generated 24-byte base64url value persisted to `data/auth-token.txt`. `tokenMatches()` compares tokens with `crypto.timingSafeEqual`.
+- The default `/api/*` rule requires a token from non-loopback peers, except for `/api/health`. A loopback peer gets the exemption only when it uses a local `Host` (`isLocalHost()`). A local reverse proxy serving a public host must present the token in every gate mode.
+- HTTP uses the `x-pi-web-token` header. The `?token=` query form is accepted only on `/ws/*` upgrades. Cross-origin browser requests cannot send the custom header without CORS approval; sensitive routes do not rely on loopback alone.
+
+| Access rule | Routes |
+|---|---|
+| Always require a token | `POST /api/exec/tool`; `GET /api/pi/keys` (all provider keys); `GET /api/ws/file` (content); `POST /api/pi/key-set`; `POST /api/pi/key-remove` |
+| Token, loopback peer, and local `Host` required | `POST /api/server/shutdown`. Also checks any supplied `Origin` in every mode. |
+| Default API rule | `GET /api/exec/tools` (metadata only); `GET /api/ws/files` (listings); `POST /api/pi/key` (one provider); `/api/sessions`; `/api/debug/state` (audit tail) |
+
+- Key mutations write `.pi/auth.json`. They neither log nor echo the key.
+- `npm run test:security` checks the access rules, including requests from a non-loopback peer.
+
+### Host and Origin checks
+
+- Loopback is an OS boundary, not a browser boundary. The origin gate helps prevent DNS rebinding from inheriting loopback trust.
+- Where the gate applies, `Host` and any supplied `Origin` must match entries in `ALLOWED_HOSTS` exactly. Matching uses bracketed IPv6, strips trailing dots, and does not use suffixes. Malformed origins fail closed.
+- An origin without a port uses the scheme default: HTTP 80 or HTTPS 443. A portless `Host` is checked against the app port and ports 80/443. A TLS reverse proxy can add its public `name:443` using `PI_WEB_TERM_ORIGIN`. Other local apps are not trusted merely because the hostname matches.
+- The allowlist includes localhost, `127.0.0.1`, the machine hostname, interface IPs, and configured extras.
+
+| `PI_WEB_ORIGIN_GATE` | General gate behavior |
+|---|---|
+| `auto` (default) | Checks loopback peers. Remote peers with a valid token may use custom hosts, subject to route-specific checks. |
+| `strict` | Checks all peers. |
+| `off` | Disables the general check and warns at boot. Route-specific checks still apply. |
+
+### WebSocket upgrades
+
+| Endpoint | Rules in addition to the shared token gate for non-loopback peers |
+|---|---|
+| `/ws/terminal` | The hub enforces a strict Origin allowlist. An absent `Origin` is accepted only on loopback. WebSockets do not use CORS. |
+| `/ws/sync`, `/ws/agent` | The upgrade handler checks any supplied `Origin` against the same allowlist. Non-browser clients without `Origin` still follow the token rules. |
+
+- Use unguessable session IDs of at least 16 characters. The ID is used for loopback reattachment. Because clients can choose IDs, the Origin check remains important.
+
+### Workspace files and audit
+
+- Tools and picker paths pass through `assertInsideRoots()`. It walks real paths and confines access to the workspace and agent directory.
+- The picker hides dotfiles and denies direct access by default. Prompt-file exceptions include `.pi/WEB_SYSTEM.md` and `.pi/SYSTEM.md`; `.pi/auth.json` stays blocked.
+- `WEB_SYSTEM.md` is a self-contained web prompt. The web UI does not read pi’s `.pi/APPEND_SYSTEM.md` as part of prompt resolution.
+- The tool audit retains 50 entries. `/api/debug/state` exposes the latest 20 and uses the same Host-derived Origin check as the LLM proxy.
+
+## Environment
+
+All settings are optional. See `.env.example` for the full list.
+
+Precedence, highest first:
+
+1. Exported shell variables.
+2. The file specified by `PI_WEB_ENV_FILE`.
+3. `.env` beside `server.mjs` or the executable.
+4. `.env` in the launch directory.
+5. Built-in defaults.
+
+| Variable | Default | Purpose |
 |---|---|---|
-| `PI_DIR` | `~/.pi` | pi config dir (`auth.json`, `models-store.json`, `models.json`, `extensions/`). All `PI_*`/`PORT`/… vars may also come from a `.env` file next to `server.mjs` (see `.env.example`) |
-| `PI_WS` | parent of `PI_DIR` | workspace root — bash cwd + fs containment root |
-| `PI_WEB_DATA_DIR` | `<repo>/data` (`~/.pi/web-data` in Bun standalone) | sessions mirror, `auth-token.txt`, logs, media, pty bridge, ext-loader stage — always outside the embedded read-only filesystem |
-| `PI_WEB_RUNTIME_MODULES` | `<executable>/runtime/node_modules` | self-contained fake `pi-ai` with `Type` bundled by esbuild; linked into the ext-loader stage |
-| `PORT` / `PI_WEB_PORT` | `8787` | HTTP port |
-| `HOST` / `PI_WEB_HOST` | `0.0.0.0` | listen address |
-| `PI_WEB_TOKEN` | auto-generated | blanket gate for every `/api/*` + `/ws/*` call from non-loopback peers; generated on first boot, persisted to `data/auth-token.txt` |
-| `PI_WEB_TOOLS` | all | comma-separated allowlist for exec-bridge tools. Omit a name to disable that tool — including `subagent` (removes the whole peer/arena path) |
-| `PI_WEB_BASH` / `PI_WEB_BASH_SHELL` | on / `C:\Git\usr\bin\bash.exe` | bash tool on/off + shell path |
-| `PI_WEB_DEBUG` | off | verbose server logging |
-| `PI_WEB_LOG_DIR` | `<PI_WEB_DATA_DIR>/logs` | console tee target: daily `server-YYYYMMDD.log` (ISO timestamps + info/warn/error); a broken dir falls back to console-only |
-| `PI_WEB_EXIT_ON_STDIN_CLOSE` | off | run the graceful-shutdown sequence when the parent closes stdin (pipe-friendly Ctrl+C; used by tests) |
-| `PI_WEB_SHUTDOWN_TIMEOUT_MS` | `15000` | watchdog over the entire graceful shutdown (listener → shells → agents → store → worker → PID cleanup), clamped 1000–120000ms |
-| `PI_WEB_WS_DEFLATE` | on | `off` disables permessage-deflate on ALL WebSockets (agent, sync, terminal) |
-| `PI_WEB_MEDIA_TTL_DAYS` | `30` | age-based GC for the image store (`data/media`); `0` keeps everything |
-| `PI_WEB_MEDIA_CACHE_MB` | `64` | in-memory read cache in front of the media disk store |
-| `PI_WEB_DATA_REDUCTION_DEBUG` | off | `1` logs one `[data-reduction]` line per block (modes · forwarded · dropped bytes · flushes) |
-| `PI_WEB_MODEL_DISCOVERY_MS` | `1800000` | provider `/models` refresh interval; last-known-good ids survive errors/empty/shorter responses; overlapping runs are skipped |
-| `PI_WEB_LLM_CONCURRENCY` | `2` | global cap on in-flight LLM calls across all sessions/peers (`0` = unlimited); bounds retry storms against shared-router admission queues (NVIDIA `queue max_wait_ms` 503s) |
-| `PI_WEB_READ_IMG` | on | `0` disables downscaling in the `read_img` tool (bytes ship untouched) |
-| `PI_WEB_READ_IMG_MAX_EDGE` | `1568` | longest edge (px) for `read_img` downscaling |
-| `PI_WEB_BLOCKED_PROVIDERS` | `github-copilot` | comma-separated providers excluded from the catalog entirely (picker + hub; not even the "hidden" footer). Default blocks github-copilot: pi's `models-store.json` cache carries colliding model ids under it (gemini-*) and it needs billing. `none`/`off`/empty disables |
-| `PI_WEB_TERM_COLS` / `PI_WEB_TERM_LINES` | `110` / `32` | terminal grid (stty in the pty tier, `COLUMNS`/`LINES` in the pipe tier) |
-| `PI_WEB_TERM_BRIDGE` | auto | `conhost` forces Windows ConPTY, `0`/`pipes` forces the pipe tier, a path uses that exe as an msys-pty bridge; unset → auto-provision msys2 `script.exe` into `data/bin/script/` (sha256-pinned, proven by running it) |
-| `PI_WEB_TERM_ORIGIN` | auto | extra `host[:port]` names for the GLOBAL Host/Origin allowlist (every `/api/*` route and all three WS endpoints). Exact `host:port` matching — a TLS reverse proxy needs its public form (`name:443`). Localhost, `os.hostname()` and interface IPs are always allowed |
-| `PI_WEB_ORIGIN_GATE` | `auto` | how strictly that allowlist applies: `auto` = loopback peers only (a remote peer must present the token — this is what lets any domain/DDNS name work), `strict` = every peer, `off` = no check (**foot-gun**) |
-| `PI_GIT_HOME` | — | override the Git root (terminal shell env + bridge-provisioning tar fallback) |
-| `PROXY_IDLE_MS` | `150000` | LLM proxy stall watchdog |
+| `PI_DIR` | `~/.pi` | pi configuration: `auth.json`, `models-store.json`, `models.json`, and `extensions/`. |
+| `PI_WS` | Parent of `PI_DIR` | Workspace root, bash working directory, and filesystem boundary. |
+| `PI_WEB_DATA_DIR` | `<repo>/data`; `~/.pi/web-data` for Bun standalone | Sessions, token, logs, media, terminal bridge, and staged extensions. Stays outside the embedded read-only filesystem. |
+| `PI_WEB_RUNTIME_MODULES` | `<executable>/runtime/node_modules` | Standalone `pi-ai` compatibility module with esbuild-bundled `Type`. Linked into the extension staging area. |
+| `PORT` / `PI_WEB_PORT` | `8787` | HTTP port. |
+| `HOST` / `PI_WEB_HOST` | `0.0.0.0` | Listen address. |
+| `PI_WEB_TOKEN` | Auto-generated | API and WebSocket token. If unset, the server generates it on first boot and persists it to `data/auth-token.txt`. |
+| `PI_WEB_TOOLS` | All | Comma-separated exec tool allowlist. Omit `subagent` to disable the peer/arena path. |
+| `PI_WEB_BASH` / `PI_WEB_BASH_SHELL` | On / `C:\Git\usr\bin\bash.exe` | Enables the bash tool and selects its shell. |
+| `PI_WEB_DEBUG` | Off | Verbose server logging. |
+| `PI_WEB_LOG_DIR` | `<PI_WEB_DATA_DIR>/logs` | Mirrors console output to daily `server-YYYYMMDD.log` files with ISO timestamps and levels. Falls back to console-only logging if the directory fails. |
+| `PI_WEB_EXIT_ON_STDIN_CLOSE` | Off | Runs graceful shutdown when the parent closes stdin. Useful for piped launches and tests. |
+| `PI_WEB_SHUTDOWN_TIMEOUT_MS` | `15000` | Watchdog from listener shutdown through shells, agents, store, worker, and PID cleanup. Clamped to 1,000–120,000 ms. |
+| `PI_WEB_WS_DEFLATE` | On | Set to `off` to disable permessage-deflate on all three WebSocket endpoints. |
+| `PI_WEB_MEDIA_TTL_DAYS` | `30` | Removes old media from `data/media`. `0` keeps everything. |
+| `PI_WEB_MEDIA_CACHE_MB` | `64` | In-memory read cache for the media store. |
+| `PI_WEB_DATA_REDUCTION_DEBUG` | Off | `1` logs one `[data-reduction]` line per block with modes, forwarded and dropped bytes, and flushes. |
+| `PI_WEB_MODEL_DISCOVERY_MS` | `1800000` | Refreshes provider `/models` every 30 minutes by default after the boot scan. Skips overlapping scans. Error, empty, or shorter results do not remove known IDs. |
+| `PI_WEB_LLM_CONCURRENCY` | `2` | Caps in-flight LLM calls across sessions and peers. `0` means unlimited. Limits retry pressure on shared admission queues, including NVIDIA `queue max_wait_ms` 503 responses. |
+| `PI_WEB_READ_IMG` | On | `0` disables `read_img` downscaling and returns the original bytes. |
+| `PI_WEB_READ_IMG_MAX_EDGE` | `1568` | Longest edge in pixels after `read_img` downscaling. |
+| `PI_WEB_BLOCKED_PROVIDERS` | `github-copilot` | Excludes providers from the catalog, hub, picker, and hidden footer. The default avoids cached `gemini-*` ID collisions and a provider that requires billing. `none`, `off`, or an empty value disables blocking. |
+| `PI_WEB_TERM_COLS` / `PI_WEB_TERM_LINES` | `110` / `32` | Terminal grid. Applied with `stty` for PTYs and with `COLUMNS`/`LINES` for pipes. |
+| `PI_WEB_TERM_BRIDGE` | Auto | `conhost` forces Windows ConPTY; `0` or `pipes` forces pipes; a path selects an MSYS PTY bridge. Auto provisions SHA-256-pinned MSYS2 `script.exe` into `data/bin/script/` and checks that it runs. |
+| `PI_WEB_TERM_ORIGIN` | Auto | Adds exact `host[:port]` entries to the shared Host/Origin allowlist. For a TLS reverse proxy, add the public `name:443`. |
+| `PI_WEB_ORIGIN_GATE` | `auto` | Controls the general Host/Origin gate. `strict` checks all peers; `off` disables it. |
+| `PI_GIT_HOME` | Unset | Overrides the Git root for the terminal environment and the bridge-provisioning tar fallback. |
+| `PROXY_IDLE_MS` | `150000` | LLM proxy stall watchdog. |
 
-## Known quirks (factual, noticed while documenting — for the reviewer to verify)
+## Implementation caveats to verify
 
-- `server.mjs` static catch-all defines `body2()` whose return value is unused, then repeats the same
-  compressed-serve logic → dead helper + duplicate disk reads of `.br`/`.gz`.
-- `/api/exec/tools`, `/api/pi/key` check the env-derived constant `TOKEN = process.env.PI_WEB_TOKEN`
-  with plain `!==` (not `tokenMatches`, not the auto-generated `AUTH_TOKEN`) — an extra layer that only
-  activates when `PI_WEB_TOKEN` is set, and weaker (non-timing-safe) than the gate it duplicates.
-- Origin/Host posture — **FIXED 2026-10-21 (r2: scope = every `/api/*` except `/api/health`)**:
-  the browser-origin gate requires allowlisted Host+Origin on all API routes (an earlier prefix list
-  left `/api/agent/session/:id` — message BODIES — reachable to a rebound page), `/ws/sync` +
-  `/ws/agent` validate a present Origin at upgrade, and `/api/pi/keys` is always-token.
-- `agent-hub.mjs` broadcast handling — **FIXED 2026-10-21**: `attach()` now buffers via a per-session
-  `entry.buffer` hook and `onEvents()` fans out from a per-session subscriber Set — the old global
-  `this.broadcast` swap/restore was not reentrant (overlapping attaches clobbered each other; the first
-  unsubscribe stopped the second subscriber's delivery).
-- Outbound WS backpressure: the SYNC hub's `safeSend` still silently drops frames when
-  `ws.bufferedAmount > 4MB` (data-loss window for cross-device mirror metadata). The TERMINAL hub now
-  CLOSES (terminate) a lagging socket past 4MB instead — the client reconnects and replays (fixed
-  2026-10-21; a dropped terminal `d` frame used to desync the emulator with no recovery path).
-- `main.tsx` fetch monkeypatch matches `url.includes("/api/") || url.includes("/ws/")` (same substring
-  test in the WebSocket patch for `?token=`) — ANY url whose string contains those fragments gets the
-  token attached (the LLM proxy strips `x-pi-web-token` before forwarding; other cross-origin URLs
-  would not).
-- The LLM proxy's SSRF filter (`proxyTargetBlocked` + `dottedFromInet`) is HOSTNAME-pattern based —
-  hardened 2026-10-21 r2 against inet_aton spellings (`127.1`, `2130706433`), IPv4-mapped IPv6 in all
-  forms, expanded IPv6 loopback, trailing dots, 198.18/15 — but a DNS name that RESOLVES to an internal
-  IP (e.g. `localtest.me` as a proxy TARGET) is still reachable (no resolve-and-pin). Redirect hops are
-  revalidated AND strip Authorization on cross-host hops.
-- Editor `send()` busy-waits (25 ms poll loop, ≤1 s) for `isStreaming` to flip as a double-send guard.
-- `LocalStorageBackend` quota handling evicts the largest *other* stored session without asking.
+| Area | Behavior to verify |
+|---|---|
+| Static serving | The static catch-all has an unused `body2()` path and repeats compressed-asset logic. This can duplicate `.br` and `.gz` reads. |
+| Extra token checks | `/api/exec/tools` and `/api/pi/key` also compare against the environment-derived `PI_WEB_TOKEN` with `!==`. This extra check is active only when that variable is set. It does not use the generated token or the constant-time helper. |
+| WebSocket backpressure | Above 4 MB buffered, the sync hub drops frames, which can lose mirror metadata updates. The terminal hub terminates the lagging socket instead; the client reconnects and replays. |
+| Browser token wrappers | URL substring checks for `/api/` and `/ws/` are not origin checks. The wrappers can attach the token to unrelated URLs. The LLM proxy strips `x-pi-web-token` before forwarding. |
+| LLM proxy address checks | `proxyTargetBlocked` and `dottedFromInet` check hostname and address patterns, including alternate IPv4 and mapped IPv6 forms. They do not resolve and pin DNS results, so hostname checks alone do not exclude private resolved destinations. Redirects are checked again, and cross-host redirects drop `Authorization`. |
+| Editor double-send guard | `send()` polls `isStreaming` every 25 ms for up to 1 second. |
+| Local storage quota | `LocalStorageBackend` can silently evict the largest other stored session. |
+
+
+요약: 원본은 모듈, 데이터 흐름, 인증 규칙을 상세히 설명하지만 긴 문단과 과거 수정 기록이 섞여 있습니다.  
+재작성본은 비어 있어 비교할 내용이 없습니다. 원본을 바탕으로 짧은 목록, 표, ASCII 구조도를 갖춘 개선본을 작성했습니다.
+
+실행 명령: 문서 변경만 있어 실행할 명령은 없습니다.

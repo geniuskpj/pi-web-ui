@@ -1,776 +1,484 @@
 # server.mjs — Server internals
 
-> Updated 2026-12-12 · See also: [architecture.md](architecture.md) (module map, trust model) ·
-[client.md](client.md) (browser caller) · [terminal.md](terminal.md) (terminal WS security)
+Updated 2026-12-21
 
-Covers `server.mjs`, `agent-hub.mjs`, `session-worker.mjs`, `session-id.mjs`.
-See [architecture.md](architecture.md) for the module map and trust-boundary summary.
+> See also: [ architecture and module map](architecture.md) · [browser client](client.md) · [terminal protocol and security](terminal.md)
 
-## Configuration & `.env`
+## Configuration and `.env`
 
-Precedence: exported shell env > `PI_WEB_ENV_FILE` > `.env` next to `server.mjs`/the executable > `.env` in the launch directory > built-in defaults (a tiny built-in loader runs before config is read; existing env wins). The loader accepts UTF-8 with/without BOM and UTF-16LE/BE, plus optional `export KEY=value` lines, and the boot log names the selected file. The app runs with **no** env vars set. `.env.example` documents every knob. `PI_DIR` defaults to `~/.pi` on every platform, and a configured `PI_WS` is created if it does not exist yet. The GUI passes its per-user `.env` through `PI_WEB_ENV_FILE`, falling back to one beside the desktop executable; its own directory/terminal values are only defaults when the file does not set them.
+- Precedence: exported environment → `PI_WEB_ENV_FILE` → `.env` beside `server.mjs` or the executable → `.env` in the launch directory → built-in defaults.
+- The boot loader in `server.mjs` runs before configuration is read. It preserves existing environment values, accepts optional `export` prefixes, and logs the selected file.
+- No environment variables are required. See `.env.example` for the complete list.
 
-## Auth (`tokenMatches`, `authorized`, `isLoopback`)
+| Setting | Default or behavior |
+|---|---|
+| `PI_DIR` | `~/.pi` on every platform |
+| `PI_WS` | A configured workspace directory is created if missing |
+| `PI_WEB_LLM_CONCURRENCY` | `2`; a global semaphore in `agent-hub.mjs` limits in-flight LLM calls across sessions |
 
-- `AUTH_TOKEN`: env `PI_WEB_TOKEN` → else `data/auth-token.txt` → else generate
-  `crypto.randomBytes(24).toString("base64url")` and persist (file mode = platform default — no chmod
-  anywhere in server.mjs; the boot log prints only the file PATH, never the token).
-- `requestToken()`: header `x-pi-web-token`, OR `?token=` **only for `/ws/*`** (2026-10-23).
-  The query form exists for WebSocket (WS cannot set custom headers); on plain HTTP it is
-  REFUSED — query tokens leak via Referer, history and reverse-proxy logs, and WS has no CORS,
-  so a foreign page could otherwise dial `ws://host/ws/…?token=…` if the URL ever escaped. Use the
-  The token is a Settings credential (`localStorage pi.webToken`) — it is never read from the URL,
-  and no share-link path exists (2026-10-23, grok review: a URL token hands out full control).
-- `tokenMatches()`: length check + `crypto.timingSafeEqual` (timing-safe).
-- `authorized()`: a loopback peer is trusted ONLY when it addresses us by a LOCAL name
-  (`isLocalHost()`: localhost / `os.hostname()` / interface IPs) — a local reverse proxy makes the
-  peer loopback while serving a public Host, and that path must present the token; every other peer
-  needs the token. Loopback = remoteAddress `127.0.0.1` / `::1` / `::ffff:127.0.0.1` (socket peer
-  ONLY — `X-Forwarded-For` is never consulted). The gate MODE never changes this rule.
-- **Browser-origin gate (2026-10-21 r2; retuned 2026-10-23 after the grok PR review)**:
-  `ALLOWED_HOSTS` holds EXACT `host:port` entries: localhost, 127.0.0.1, `[::1]`, `os.hostname()`,
-  ALL non-internal interfaces (IPv4 + bracketed IPv6, zone ids stripped) at the app port, plus
-  `PI_WEB_TERM_ORIGIN` extras (scheme stripped, bare IPv6 bracket-wrapped, portless → app port).
-  `LOCAL_NAMES` (`hostName()`: lowercase, trailing FQDN dot stripped, port stripped, IPv6 bracketed)
-  is the subset that means "this machine" and is used ONLY by `isLocalHost()` for the token
-  exemption — never for matching. `browserOriginAllowed(req)` requires the `Host` header AND the
-  `Origin` header (when present) to match, and the match is EXACT: a missing Origin port means the
-  SCHEME DEFAULT (http→80, https→443), and a portless `Host` is tried as the app port plus 80/443
-  (`hostCandidates()`), so a TLS proxy works by listing its public form (`name:443`) while
-  `Origin: http://localhost:3000` from another local app stays rejected — "ignore the port" would
-  have accepted it (that was the first attempt; the review caught it). A malformed Origin (`null`)
-  fails CLOSED, and there is no suffix/`includes` matching (`localhost.evil.com` is rejected).
-  The terminal hub receives the SAME rule as a predicate (`originAllowed`), so the two cannot drift.
-  **Strictness — `PI_WEB_ORIGIN_GATE`** (`auto` default | `strict` | `off`, applied by the
-  `originGateApplies()` predicate): `auto` gates **loopback peers only**, because loopback is the one
-  trust path that skips the token — a rebinding page (served from `evil.com:PORT`, DNS flipped to
-  127.0.0.1) still arrives as loopback and is still rejected, while a remote peer that presents the
-  token may use ANY hostname (this is what makes a DDNS/domain work with zero config; before
-  2026-10-23 every custom name needed `PI_WEB_TERM_ORIGIN` and a TLS proxy could never work).
-  `strict` restores the old every-peer behaviour; `off` disables the gate entirely and logs a loud
-  WARNING at boot (plus a second warning when `HOST` is a wildcard) — a rebinding page can then read
-  `/api/sessions` with no token. Applied by middleware to **every `/api/*` route except `/api/health`**
-  (r2: the original prefix list left `/api/agent/session/:id` — which returns message BODIES —
-  un-gated) and at upgrade to `/ws/sync` + `/ws/agent` (a missing Origin = non-browser client →
-  token gate only). `headerHostAllowed` still normalizes FQDN trailing dots and portless Hosts.
-  Rationale: loopback trust is not a browser boundary.
-- **Always-token routes** (loopback is NOT enough, any gate mode): `POST /api/exec/tool`,
-  `GET /api/pi/keys` (+`POST /api/pi/key`), `/api/ws/file*` (workspace reads), token read/rotate.
-  The allowlist is not a local-attacker control — a local process just sends `Host: 127.0.0.1`.
-- **Client surfacing (`src/server-auth.ts`)**: the fetch patch attaches the token and now reports
-  `401`/`403` to the shell (banner in `main.tsx`): `no-token`, `bad-token`, `host-blocked`
-  (shows the server's own error string) or `offline` — a blocked host used to look like an empty
-  session list.
-- Middleware (first `app.use`): 401 for any `/api/*` except `/api/health` when not authorized; logs
-  every `/api/*` request (errors to console.error always, successes only in debug).
+## Authentication and browser-origin checks
 
-## Endpoints (all JSON unless noted)
+### Credentials and peer trust
+
+- `server.mjs`: `AUTH_TOKEN` comes from `PI_WEB_TOKEN`, then `data/auth-token.txt`. If neither provides a token, the server generates 24 random bytes, encodes them as base64url, and persists the result with the platform's default file mode. The boot log prints the path, not the token.
+- `requestToken()` reads `x-pi-web-token`. It accepts `?token=` only on `/ws/*`, where browser WebSocket clients cannot set custom headers. HTTP query tokens are rejected. Keep token-bearing WebSocket URLs out of logs and shared links.
+- `tokenMatches()` checks length before using `crypto.timingSafeEqual`.
+- `authorized()` exempts a request from the token check only when both `isLoopback()` and `isLocalHost()` pass. A reverse proxy connecting over loopback with a public `Host` does not qualify.
+- `isLoopback()` uses the socket's `remoteAddress`: `127.0.0.1`, `::1`, or `::ffff:127.0.0.1`. It ignores `X-Forwarded-For`.
+- `isLocalHost()` uses `LOCAL_NAMES`: localhost, the machine hostname, and local interface addresses. `hostName()` lowercases names, strips trailing DNS dots and ports, and brackets IPv6. Extra allowed origins do not grant the token exemption.
+
+### Host and Origin matching
+
+- `server.mjs`: `browserOriginAllowed()` requires a matching `Host` and, when present, a matching `Origin`. `ALLOWED_HOSTS` contains exact host-and-port entries. It does not use suffix or substring matching.
+- Built-in entries cover `localhost`, `127.0.0.1`, `[::1]`, `os.hostname()`, and non-internal interface addresses at the app port. IPv6 addresses are bracketed and zone IDs are stripped.
+- `PI_WEB_TERM_ORIGIN` adds entries. Schemes are stripped, bare IPv6 is bracketed, and an omitted port defaults to the app port.
+- `hostCandidates()` and `headerHostAllowed()` normalize trailing DNS dots and try a portless `Host` at the app port, 80, and 443. An `Origin` without a port uses its scheme default: 80 for HTTP and 443 for HTTPS. List a public TLS proxy as `name:443`.
+- A malformed or opaque `Origin`, including `null`, fails closed. The terminal hub receives the same matching predicate as `originAllowed`; see [terminal.md](terminal.md) for its upgrade policy.
+- The allowlist is a browser boundary, not a defense against local processes that can set their own headers.
+
+### Gate modes and scope
+
+| `PI_WEB_ORIGIN_GATE` | `server.mjs`: `originGateApplies()` |
+|---|---|
+| `auto` (default) | Checks loopback peers. Token-authenticated remote peers can use a custom hostname without adding it to the allowlist. |
+| `strict` | Checks every peer. |
+| `off` | Disables the common gate. Boot logs a warning and adds a second warning if `HOST` is a wildcard. Loopback token exemptions still apply, so disabling the gate removes DNS rebinding protection from those routes. |
+
+- The first `app.use` in `server.mjs` applies blanket authorization and the applicable origin gate to `/api/*`, except `/api/health`. Failed authorization returns `401`. API errors are always logged; successful requests are logged in debug mode.
+- The gate mode does not alter `authorized()` or any route-specific check. The [endpoint table](#endpoints) is the reference for token requirements.
+- `/ws/sync` and `/ws/agent` use the upgrade flow below.
+
+## Upgrade routing
+
+1. `server.mjs`: `serve().on("upgrade")` runs `authorized()`. An unauthorized upgrade gets `401`, then the socket is destroyed.
+2. For `/ws/sync` and `/ws/agent`, check a present `Origin` with `browserOriginAllowed()` only when `originGateApplies()` is true. With no `Origin`, authorization still applies but there is no browser-origin check.
+3. `/ws/sync` and `/ws/agent` share a WSS with a 25 MB `maxPayload`. `/ws/terminal` delegates to `terminalHub.handleUpgrade()`; see [terminal.md](terminal.md). Unknown paths are destroyed.
+
+## Endpoints
+
+JSON unless noted. **Blanket** means `authorized()` plus the applicable browser-origin gate. **Always token** adds a matching token even for loopback requests to a local `Host`. **Env-token check** denotes the extra check when `PI_WEB_TOKEN` is configured.
 
 | Route | Auth | Notes |
 |---|---|---|
-| `GET /api/health` | none | `{ok, bootId, buildId, piDir}` — buildId parsed from the hashed bundle filename |
-| `GET /api/version` | blanket | same ids |
-| `GET /api/pi/config` | blanket | REBUILDS the provider catalog (`lib/pi-catalog.mjs` — see below) → providers with models (`origin`, `keyless`) + defaults |
-| `GET /api/pi/system` | blanket | system-prompt resolution (below) |
-| `GET /api/pi/keys` | **always token** (2026-10-21) | **returns ALL resolved provider keys** (auth.json + models.json + keyless placeholders) — strongest secrets oracle; no client call path uses it |
-| `POST /api/pi/key` | blanket + env-TOKEN check | `{provider}` → `{provider, key, keyless?}`; **404 only when nothing resolves** — a models.json provider that needs no credential answers `{key:"none", keyless:true}` so the browser never prompts for one |
-| `POST /api/pi/key-set` | **always token** (2026-12-06) | `{provider, key}` → atomic write to `.pi/auth.json` (mode 0600, tmp+rename), `refreshModelsStore()` + provider `/models` discovery. Makes a Settings-typed key visible in the picker. Key is never logged/echoed; provider name validated (`[A-Za-z0-9._-]`), key ≤4096 chars |
-| `POST /api/pi/key-remove` | **always token** (2026-12-06) | `{provider}` → removes the auth.json entry (other entries preserved), catalog refresh; idempotent `removed:false` when absent. A models.json entry for the provider still stands |
-| `GET /api/sessions` | blanket | worker `list` (metadata only), 1s-cached (`listCached`) |
-| `POST /api/sessions` | blanket | returns a fresh `crypto.randomUUID()` (creates nothing) |
-| `GET /api/exec/tools` | blanket (+env-TOKEN if set) | tool defs minus `execute`; `stream:true` for bash |
-| `POST /api/exec/tool` | **always token** | exec bridge (below) |
-| `GET /api/ws/files?path=` | blanket | directory listing (picker) |
-| `GET /api/ws/file?path=` | **always token** | file content: image → base64, text → NUL-sniff, 8MB cap |
-| `GET /api/debug/state` | blanket + same-origin Origin check | boot/build ids, counters, `execAudit` tail (20) |
-| `ANY /api/proxy` + `/api/proxy/*` | blanket | LLM CORS proxy (below) |
-| `GET /` | none | injected index.html (manifest-fitted hashed asset names, no-cache) |
-| `GET *` | none | static catch-all (below) |
-| `WS /ws/sync`, `WS /ws/agent` | token for non-loopback at upgrade | hubs below |
-| `WS /ws/terminal` | token for non-loopback + hub Origin allowlist | see [terminal.md](terminal.md) |
-| `POST /api/agent/*`, `GET /api/agent/session/:id`, `GET /api/agent/events` (SSE) | blanket | server-side agent path |
-| `GET /api/agent/session/:id/search?q=&limit=&afterSeq=` | blanket | **whole-session find** (below): scans the array `/range` serves from, JSON, seq-keyed hits |
-| `GET /api/ws/search?q=&dir=&perFile=&limit=` | **always token** | **workspace find** (below): `spawn(rg, argv)`, `--json`, .gitignore honored, capped + killed on disconnect |
+| `GET /api/health` | None | `{ok, bootId, buildId, piDir}`. `buildId` comes from the hashed bundle filename. |
+| `GET /api/version` | Blanket | Server identity and build IDs. |
+| `GET /api/pi/config` | Blanket | Rebuilds the [provider catalog](#provider-catalog). Returns providers, models, `origin`, `keyless`, and defaults. |
+| `GET /api/pi/system` | Blanket | [System-prompt resolution](#system-prompt-resolution). |
+| `GET /api/pi/keys` | **Always token** | Returns all resolved provider keys, including placeholders. No client call path uses it. |
+| `POST /api/pi/key` | Blanket + env-token check | `{provider}` → `{provider, key, keyless?}`. `404` only when nothing resolves; may return a keyless placeholder. |
+| `POST /api/pi/key-set` | **Always token** | `{provider, key}`. Provider matches `[A-Za-z0-9._-]+`; key is at most 4096 characters. Writes `.pi/auth.json` atomically via temp file and rename, with mode `0600`. Calls `refreshModelsStore()` and triggers discovery. Never logs or echoes the key. |
+| `POST /api/pi/key-remove` | **Always token** | `{provider}`. Removes only that `auth.json` entry and refreshes the catalog. Returns `removed:false` if absent. A `models.json` entry still applies. |
+| Token read and rotate routes | **Always token** | Token management handlers in `server.mjs`. |
+| `GET /api/sessions` | Blanket | Metadata only. Worker `list` uses `listCached()` with a 1 s cache. `?kind=all` includes peer sessions. |
+| `POST /api/sessions` | Blanket | Returns a fresh `crypto.randomUUID()` without creating a session. |
+| `GET /api/exec/tools` | Blanket + env-token check | Tool definitions without `execute`; bash advertises `stream:true`. |
+| `POST /api/exec/tool` | **Always token** | [Exec bridge](#exec-bridge). |
+| `GET /api/ws/files?path=` | Blanket | [Workspace directory listing](#workspace-file-endpoints). |
+| `GET /api/ws/file?path=` | **Always token** | [Workspace file content](#workspace-file-endpoints). |
+| `GET /api/ws/search?q=&dir=&perFile=&limit=` | **Always token** | [Workspace search](#workspace-search). |
+| `GET /api/debug/state` | Blanket + same-origin Origin check | Boot/build IDs, counters, and the last 20 `execAudit` entries. |
+| `ANY /api/proxy`, `/api/proxy/*` | Blanket + proxy Origin check | [LLM proxy](#llm-proxy). |
+| `POST /api/agent/*`, `GET /api/agent/session/:id`, `GET /api/agent/events` | Blanket | [Agent hub](#server-side-agent-hub). Events use SSE. |
+| `GET /api/agent/session/:id/search?q=&limit=&afterSeq=` | Blanket | [Whole-session search](#whole-session-search). |
+| `GET /api/peer/roles` | Blanket | Effective [peer roles](#subagents-and-peers). |
+| `GET /api/agent/session/:id/peers` | Blanket | Peer snapshot and remaining budget. |
+| `POST /api/agent/session/:id/peers/:peerId/{stop,extend,steer,retry}` | Blanket + parent-session scope | [Peer control](#peer-status-and-control). |
+| `POST /api/server/shutdown` | **Always token** + loopback + local `Host` | Checks any supplied Origin even with the common gate off. See [Stop CLI](#stop-cli). |
+| `GET /`, `GET *` | None | Injected entry page and [static serving](#static-serving). |
+| `WS /ws/sync`, `WS /ws/agent` | [Upgrade authorization and origin gate](#upgrade-routing) | Session sync and agent events. |
+| `WS /ws/terminal` | See [terminal.md](terminal.md) | Terminal upgrade and protocol. |
 
-## Find: whole-session search + workspace search (2026-10-28)
+## Find
 
-**User request:** *“Add find function for chat/file viewer … find should be done whole target chat/session in
-server. search result ui shows each searched text with one or two line of chat”* (plus Ctrl/Cmd+F opens the
-chat find bar).
+### Whole-session search
 
-### `GET /api/agent/session/:id/search` (`lib/session-search.mjs`)
+- `lib/session-search.mjs` searches the same sequence space as `/range`. An attached session uses `agentHub.getRange(id, {})`; a cold session reads the session-worker JSONL mirror. The search is not limited to the client’s loaded window.
+- Search includes user and assistant text parts only. It excludes thinking and tool results.
+- Matching uses case-insensitive substrings, not regex. Whitespace is collapsed before matching so offsets align with snippets. A message contributes at most three hits; `limit` is capped at 200.
+- Response: `{q, source, rewriteSeq, messageCount, scanned, truncated, hits}`. `source` is `live` or `jsonl`.
+- Hit: `{seq, role, turn, turnStartSeq, turnEndSeq, summary?, snippet, matchStart, matchLen}`. Use `seq` with `/range` to jump to the hit.
+- `rewriteSeq` identifies the hub generation and is `null` for a mirror read. Edit, retry, restore, or compaction can stale the results. Append-only updates do not invalidate existing hits.
+- Test: `npm run test:search`.
 
-Why server-side: the browser holds only a tail-first WINDOW plus the display gate, so an in-page find would
-silently miss most of a large conversation. The scan runs over the **same message array `/range` serves
-from** — the hub's live transcript when the session is attached (`agentHub.getRange(id, {})`), the
-session-worker JSONL mirror when it is cold — so every hit's `seq` is directly usable by `/range` for the
-jump. Response: `{q, source: 'live'|'jsonl', rewriteSeq, messageCount, scanned, truncated, hits[]}` where a
-hit is `{seq, role, turn, turnStartSeq, turnEndSeq, summary?, snippet, matchStart, matchLen}`.
+### Workspace search
 
-- **Scope (v1, deliberate):** `user` + `assistant` TEXT parts. Tool results / thinking blocks are the bulk
-  of a session's bytes, they drown the hit list, and a jump into a 1MB tool dump is not a useful target.
-- Case-insensitive substring (no regex), whitespace collapsed ONCE before matching so the snippet offsets
-  stay valid; **≤3 hits per message** (a paste cannot flood the list), `limit` ≤200, `truncated` reported.
-- `rewriteSeq` is the HUB generation the list is as-of (`null` for a mirror read) — the client uses it to
-  mark the list stale after an edit/retry/restore/compact. Appends never invalidate (they land at the end).
-- Tests: `npm run test:search` (25 checks: roles, per-message cap, snippet offsets, truncation, malformed
-  messages, unicode).
+- `server.mjs` validates the requested directory with `assertInsideRoots()` and the dot-segment gate. It uses `spawn(rgBin(), rgArgs(q))` from `lib/rg-json.mjs`. Query text is passed as argv, never via a shell.
+- Ripgrep uses `--json -F -i`, honors `.gitignore`, and excludes `.git`. Defaults and caps include 20 matches per file, 400 matches total, 5 s wall time, and 4 MB output.
+- `c.req.raw.signal` kills the child on disconnect. Exit code `1` is an empty result, not an error.
+- Hits use workspace-relative paths. JSON output avoids parsing ambiguities with Windows drive letters.
+- Lookup order: `PI_WEB_RG` → `<PI_DIR>/bin/rg.exe` → `PATH`. A missing binary reports “ripgrep is not available.”
+- Test: `npm run test:rgjson`.
 
-### `GET /api/ws/search` (`lib/rg-json.mjs`)
+## Provider catalog
 
-`spawn(rgBin(), rgArgs(q))` at the requested dir (`assertInsideRoots` + the dot-segment gate, same as
-`/api/ws/files`), **argv only** — a user query must never reach a shell (`POST /api/exec/tool` + `bash rg`
-was rejected for exactly that reason, plus Windows quoting and `--vimgrep` being unparseable on `C:\…`).
-`--json -F -i`, `.gitignore` honored, `--glob !.git`, `--max-count 20` per file, 400 matches / 5s wall
-clock / 4MB output caps, and the child is killed on client disconnect (`c.req.raw.signal`). rg exit 1
-(“nothing found”) is a RESULT, not an error. Hit paths are returned **workspace-relative** (rg reports them
-relative to its cwd) so the client can open them directly. `rg` is looked up in `PI_WEB_RG` →
-`<PI_DIR>/bin/rg.exe` → PATH; a missing rg answers with a plain “ripgrep is not available” error.
-Tests: `npm run test:rgjson` (17 checks incl. the real CRLF/Windows-path sample).
-
-## Provider catalog (`lib/pi-catalog.mjs`, 2026-10-27)
-
-**User reports this fixes:** *“model selector should show user added provider's model”* and *“let
-openai compatible api/provider accept apiKey none”*.
-
-One pure module builds `piModelsStore` (= `name -> {name, baseUrl, api, models, apiKey, keyless,
-origin}`) from four sources; it feeds BOTH the picker (`clientProviders()` → `/api/pi/config`) and the
-hub (`_getModel` walks `.models`) and is rebuilt by `refreshModelsStore()` on every `/api/pi/config`,
-so **editing `.pi/models.json` lands in the picker without a server restart** (the refresh builds a new
-map and swaps it into the hub in ONE assignment — `hubRef.modelsStore = next` — so a run that resolves
-its model mid-refresh never sees a half-built catalog).
+- `lib/pi-catalog.mjs` builds `piModelsStore`: `name → {name, baseUrl, api, models, apiKey, keyless, origin}`.
+- `server.mjs`: each `GET /api/pi/config` calls `refreshModelsStore()`. It builds a new map, then swaps it into `hubRef.modelsStore` in one assignment. Edits to `.pi/models.json` do not require a restart.
+- `clientProviders()` supplies public catalog metadata. `agent-hub.mjs`: `AgentHub._getModel()` resolves the model used for a run.
 
 | Source | Role |
 |---|---|
-| pi-ai builtin catalog (`getBuiltinModels`) | metadata baseline for every provider the user touches |
-| `.pi/models-store.json` | pi's own discovery CACHE (wins per model id) |
-| **`.pi/models.json`** | the user's file (`{providers:{name:{baseUrl,api,apiKey,models,modelOverrides}}}`) — the documented way to add a compatible endpoint; wins per model id, adds providers. A model's `api` defaults to the provider's `api` (repeat nothing per model); `cost` is optional and defaults to zeros (pi-ai's cost calculator dereferences `model.cost.tiers`, so a model with no cost used to crash with "Cannot read properties of undefined (reading 'tiers')") |
-| `.pi/auth.json` | providers the user merely logged into (catalog models fill in) |
+| pi-ai built-ins (`getBuiltinModels()`) | Metadata baseline for providers the user configures or authenticates |
+| `.pi/models-store.json` | pi's cached discovery; overrides built-in metadata per model ID |
+| `.pi/models.json` | User configuration: `{providers:{name:{baseUrl,api,apiKey,models,modelOverrides}}}`. Adds providers and overrides cached or built-in models per ID. |
+| `.pi/auth.json` | Adds authenticated providers; catalog sources fill in their models |
 
-- **Google without the GenAI SDK (2026-12-06)**: unless `models.json` explicitly sets another `api`,
-  google models are normalized to `api: "openai-completions"` + `baseUrl:
-  "https://generativelanguage.googleapis.com/v1beta/openai"`. This is Google's documented OpenAI
-  compatibility endpoint (`aistudio.google.com/docs/openai`), so pi-ai's existing OpenAI client handles
-  auth/streaming/retries and the intentional CJS `@google/genai` stub is never constructed. An explicit
-  native `api: "google-generative-ai"` and custom `baseUrl` are preserved. `compat.supportsStore` is forced
-  **false** because this endpoint rejects pi-ai's optional `store` field with 400 `Unknown name "store"`.
-  Tests: `npm run test:catalog` §B4 + `npm run test:pikeys`; a minimal live `streamSimple()` call with
-  `gemini-3.5-flash-lite` returned `OK` (2026-12-06). Note: Google separately returns 404 for
-  `gemini-2.5-flash` (no longer available to new users) — choose a currently available model instead.
-- **Gemini tool calls (2026-12-06)**: `lib/google-generative.mjs` routes tool turns through native
-  `generateContent?key=…` instead of OpenAI compatibility. It preserves `thoughtSignature` on every
-  functionCall part and its matching functionResponse (native id lives inside `functionCall`). Plain
-  chat still uses the lighter OpenAI path. A live two-turn `get_time` loop returned a signature and
-  completed successfully. Picker output also deduplicates model ids/display names across catalog
-  sources while the hub retains aliases for resolution. `canonicalModelId()` strips the discovery
-  `models/` prefix (so `models/gemini-x` and `gemini-x` merge); the native URL builder strips it again
-  defensively, preventing `GenerateContentRequest.model: unexpected model name format`. Legacy
-  unsigned tool calls (created before the adapter or transferred from another provider) use
-  Google's documented `skip_thought_signature_validator` fallback instead of hard-failing;
-  real signatures are still preserved whenever present. Tests: `npm run test:google`,
-  `npm run test:catalog`; live `models/gemini-3.5-flash-lite` and an unsigned `default_api:exa_search`
-  follow-up both succeeded.
-- **Blocked providers (2026-12-06)**: `PI_WEB_BLOCKED_PROVIDERS` (default `github-copilot`, `none` to disable)
-  removes a provider from the catalog entirely — picker AND hub map. github-copilot's `models-store.json`
-  cache entry carries model ids that collide with other providers (e.g. `gemini-3.8-flash`,
-  `gemini-4-argon` also exist under google), and it needs billing — resolving such an id to it produced
-  `No API key for provider: github-copilot`. `AgentHub._getModel(id, provider?)` additionally prefers an
-  explicit provider, then the provider that actually has a key, so colliding ids resolve to the usable one;
-  the client sends `provider` with `set-model` (`proxy-agent.setModel(modelId, provider)`). Tests: `npm run test:catalog` §B.
+### Catalog and credential rules
 
-- **Per model id, never per provider list**: a user entry replaces the same id; the store's other models
-  survive. A provider whose models are empty everywhere is dropped (it was the “provider with an empty
-  list” bug — e.g. a store entry for `google` with zero cached models, which now shows the 24 builtin
-  ones). Provider `baseUrl` is pushed down onto models that lack one (pi does the same).
-- **Thinking effort metadata is preserved end to end**: `thinkingLevelMap` reaches the picker and hub.
-  `lib/thinking-levels.mjs` filters `null` entries, keeps omitted `off`…`high` defaults, and makes
-  `xhigh`/`max` opt-in. No map keeps the web UI's existing six choices (`off`…`xhigh`). Session restore,
-  model changes and `setThinkingLevel()` clamp to a supported effort instead of leaving an invalid one.
-- **Sticky titles cross the WS boundary**: cold hydration passes mirror `title`, and attach/getState
-  include it independently of the tail window. Legacy mirrors without one derive once from the FULL
-  initial transcript; compaction keeps that title instead of using a visible turn or summary heading.
-- **`models.json` is parsed TOLERANTLY** (`readJsonTolerant`): `//` + `/* */` comments and trailing
-  commas are stripped before a second parse attempt (a real hand-edited file had both; a hard failure
-  would take the whole catalog down). A warning names the file, but is emitted **once per changed
-  invalid version**, not on every `/api/pi/config` request or 30-minute discovery refresh. Hard parse
-  errors are deduped the same way; a successful strict JSON parse rearms diagnostics for a later
-  regression (`tests/tolerant-json-log.test.mjs`).
-- **Credentials**: `auth.json` > `models.json` `apiKey` (literal, or `$NAME`/`${NAME}` env
-  interpolation) > keyless placeholder. `apiKey: "none"` / `""` / `"null"` / an **absent** key on a
-  models.json provider = *this endpoint needs no credential*: `resolvedKeys()` returns the placeholder
-  `none`, which reaches the wire as `Authorization: Bearer none` — the local llama.cpp / vLLM / Ollama /
-  header-auth-proxy case. pi-ai's `getClientApiKey` throws `No API key for provider: X` on an empty key,
-  which is exactly what made such a provider unusable (`tests/pi-catalog-keyless.e2e.mjs` pins both the
-  working path and the contrast).
-- **A provider NOT declared in models.json never gets the placeholder** and a `!command` key is never
-  treated as keyless — a missing real credential must stay a loud `No API key for provider` instead of a
-  silent anonymous request.
-- **Never leaked**: `clientProviders()` strips `apiKey`/`api_key` from every model record and never
-  serializes the provider-level key (server-side only). Tests: `npm run test:catalog`, `npm run test:keyless`.
-- **PROVIDER MODEL DISCOVERY** (`lib/provider-models.mjs`, user request 2026-10-28: *“show other model with
-  user selected provider … you could get it when server is started”*): at boot (and every 30 min, fire and
-  forget) every usable provider with a baseUrl is asked `GET {baseUrl}/models` with its own key — the
-  OpenAI-compatible shape every endpoint (NIM, Ollama, vLLM, LM Studio, OpenRouter) serves. The ids are
-  merged into that provider's list: an id the user already wrote is left untouched, a new one inherits the
-  provider's `api`/`baseUrl` (template = the first existing model, headers included) with `reasoning: false`
-  and `discovered: true`. Discovered ids are kept in a module-level map, so a `refreshModelsStore()` (every
-  `/api/pi/config`) re-applies them instead of dropping them, and both the picker and the hub see them.
-  `updateDiscoveredModels()` keeps a CUMULATIVE last-known-good set: successful lists union old + new ids;
-  HTTP errors/timeouts/empty lists preserve the prior ids with `stale:true` instead of erasing them. A baseUrl
-  or credential change starts a fresh set, preventing cross-account leakage. Boot/timer runs cannot overlap.
-  `/api/pi/config` reports `{provider,found,live,added,at,checkedAt,stale,error}` (`found` = cumulative known,
-  `live` = latest response, `at` = last good, `checkedAt` = last attempt) and never includes the source key.
-  The refresh interval defaults to 30 min (`PI_WEB_MODEL_DISCOVERY_MS` overrides it for tests/custom setups).
-  The picker labels the group `· +N from provider` and each new row `new`; `maxAdd: 300` bounds each catalog
-  merge. Tests: `npm run test:provmodels` (pure update/merge rules) and `npm run test:discovery` (real server
-  loop through full → 500 → shorter → empty responses).
+- Merge per model ID, not per provider list. Models not replaced by the user survive. Drop a provider only if it has no models across the sources.
+- Models inherit provider `api` and `baseUrl` where omitted. Missing `cost` defaults to zeroes for pi-ai's cost calculator.
+- `readJsonTolerant()` retries parsing `models.json` after stripping comments and trailing commas. Recovery warnings and hard parse errors are logged once per changed invalid version. A successful strict parse rearms diagnostics. See `tests/tolerant-json-log.test.mjs`.
+- `resolvedKeys()` uses `auth.json` first, then `models.json` `apiKey`. The latter can be literal or interpolate `$NAME` or `${NAME}`.
+- For a provider declared in `models.json`, `"none"`, `""`, `"null"`, or an absent `apiKey` can resolve to the keyless placeholder `none`. It reaches the upstream as `Authorization: Bearer none`, satisfying the pi-ai client's nonempty-key requirement for endpoints that need no credential.
+- Providers absent from `models.json` never receive the placeholder. A `!command` key is never treated as keyless. Missing required credentials remain errors.
+- `clientProviders()` removes `apiKey` and `api_key` from model records and does not serialize the provider-level key. This rule covers catalog output, not the credential endpoints.
+- `lib/thinking-levels.mjs` preserves `thinkingLevelMap`, removes `null` entries, and retains default `off` through `high` levels when omitted. With a map, `xhigh` and `max` are opt-in. Without a map, the six levels from `off` through `xhigh` apply. Session restore, model changes, and `setThinkingLevel()` clamp to supported effort.
+- Tests: `npm run test:catalog`, `npm run test:keyless`, `tests/pi-catalog-keyless.e2e.mjs`.
 
-## System-prompt resolution (`/api/pi/system`)
+### Google and provider selection
 
-Mirrors pi's resource loader: `projectNeedsTrust()` (`.pi` symlink or any of settings.json/mcp.json/
-extensions/skills/prompts/themes/SYSTEM.md/APPEND_SYSTEM.md present) gates project files;
-`isProjectTrusted()` walks UP from the project dir through `.pi/trust.json` entries (fail-closed on
-unreadable). Precedence lives in ONE place — `lib/system-prompt.mjs`, used by both the hub and
-`/api/pi/system` — so the two cannot drift: `WEB_SYSTEM.md` (agent dir; web-UI-only filename, no trust
-gate) > project `.pi/SYSTEM.md` (trusted) > global `agentDir/SYSTEM.md`. **`APPEND_SYSTEM.md` is NOT
-read by the web path** (2026-10-25): it is pi's file, the two paths should not overlap, and the
-operator's standing instructions were merged into `.pi/WEB_SYSTEM.md` so the web prompt is one
-self-contained file. `/api/pi/system` therefore lists only the prompt-file candidates above, and
-`effective.text` carries the resolved prompt verbatim (the client uses it instead of re-deriving).
-**When no prompt file exists at all** the resolver returns a prompt COMPOSED IN CODE (pi-style tagged
-sections: `preamble`/`tools`/`rules`/`docs`/`cwd`) instead of `undefined` — before 2026-10-25 a
-deployment with a missing `pi_dir` ran the agent with no system prompt at all (pi-agent-core has no
-built-in preamble, and the hub only passes `systemPrompt` when it is truthy). `/api/pi/system` reports
-which case applies via `effective.source` (`file` | `builtin`). Test: `npm run test:sysprompt`. The server
-computes `wins` flags so the client cannot drift. Content cap 1MB/file. `projectDir` = `PI_WS` or the
-parent of `PI_DIR` (assumes `.pi` is a direct child of the workspace root — worktrees need `PI_WS`).
+- **Google compatibility:** `lib/pi-catalog.mjs` normalizes Google models to `openai-completions` at `https://generativelanguage.googleapis.com/v1beta/openai` unless `models.json` explicitly selects another API. This uses pi-ai's OpenAI client without constructing the bundled `@google/genai` stub. An explicit native `google-generative-ai` API and custom base URL are preserved. The compatibility endpoint gets `compat.supportsStore: false` because it rejects `store`.
+- **Gemini tool routing:** `lib/google-generative.mjs` sends tool turns through native `generateContent` and preserves `thoughtSignature` on each function call and its matching response. The native ID lives inside `functionCall`. Plain chat uses the OpenAI-compatible path by default.
+- **Catalog deduplication:** `clientProviders()` deduplicates model IDs and display names across sources; the hub retains aliases. `canonicalModelId()` removes the discovery prefix `models/`. The native URL builder also strips it.
+- **Unsigned Gemini calls:** The native adapter uses Google's `skip_thought_signature_validator` fallback for unsigned calls, including imported history. It preserves real signatures whenever present.
+- **Blocked providers:** `PI_WEB_BLOCKED_PROVIDERS` removes providers from public output and the hub map. It defaults to `github-copilot`; `none` disables the blocklist. `AgentHub._getModel(id, provider?)` prefers the explicit provider, then one with a credential. `set-model` can carry both model ID and provider.
+- Tests: `npm run test:catalog`, `npm run test:pikeys`, `npm run test:google`.
 
-## Extension loader (`loadPiExtensions`)
+### Provider model discovery
 
-Stages `AGENT_DIR/extensions/*.{ts,js}` into `data/ext-loader/extensions/` with a generated
-`node_modules/@earendil-works/pi-coding-agent` shim (package.json + `index.mjs` exporting
-`defineTool = t => t`), then dynamic-imports each. Bun packages also ship `runtime/node_modules`;
-`stageRuntimeModules()` links the packaged resolver tree into the stage (junction on Windows, dir
-symlink elsewhere, copy fallback). The default tree is a self-contained fake `pi-ai` package with
-`Type` bundled by esbuild, so there is no separate `typebox` directory. That is all current extensions
-import, so OpenAI and the full pi runtime stay inside the server bundle. Override the resolver root
-with `PI_WEB_RUNTIME_MODULES` when an extension needs a fuller API (the GUI points it at its packaged
-runtime). `mod.default(pi)` receives a Proxy: real props (`registerTool` collects into
-`extensionTools` with `_from`, `cwd`, `agentDir`); any other `pi.*` access returns a loud no-op function
-(`console.warn` per call, never silent). Failures are collected in `extensionErrors` (surfaced by
-`/api/exec/tools`). `loadPiExtensions()` is fired async during boot — an early `/api/exec/tools` call
-can race it and list no extension tools. Extension code is trusted by definition — same as the pi TUI
-loading it; the token is the trust boundary.
+- `server.mjs` starts discovery asynchronously at boot and repeats it at the `PI_WEB_MODEL_DISCOVERY_MS` interval, which defaults to 30 minutes. Runs cannot overlap.
+- `lib/provider-models.mjs` requests `GET {baseUrl}/models` with the provider's own key for each usable provider with a base URL.
+- A discovered ID never replaces one already configured. New entries inherit the provider's API and base URL, use the first model as a template including headers, and set `reasoning:false` and `discovered:true`. `maxAdd: 300` bounds each catalog merge.
+- `updateDiscoveredModels()` unions successful lists with the last-known-good IDs. HTTP errors, timeouts, and empty lists retain prior IDs with `stale:true`. Changing the base URL or credential resets the set.
+- The module-level discovery map is reapplied by `refreshModelsStore()`. Both catalog output and hub resolution see the merged list.
+- `/api/pi/config` exposes discovery metadata, not credentials:
 
-## Builtin tools (`builtinTools`)
+  | Field | Meaning |
+  |---|---|
+  | `provider` | Provider name |
+  | `found` | Cumulative known IDs |
+  | `live` | IDs in the latest response |
+  | `added` | Newly added IDs |
+  | `at` | Last successful discovery |
+  | `checkedAt` | Last attempt |
+  | `stale`, `error` | Freshness and failure details |
 
-Common helpers:
+- Tests: `npm run test:provmodels`, `npm run test:discovery`.
 
-- `normalizePathArg()`: strips wrapping quotes/backticks (incl. curly), expands `~`, rewrites Git Bash
-  `/c/...` → `C:/...`, collapses over-escaped backslashes.
-- `assertInsideRoots(p, {mustExist})`: normalize → resolve (relative anchors to WORKSPACE_DIR) → walk
-  UP to the nearest **existing** ancestor, `realpathSync` it, require `rp === root || startsWith(root +
-  sep)` for any root in {WORKSPACE_DIR, AGENT_DIR} realpathed → returns the resolved path. Symlinks and
-  `..` escapes fail closed. (TOCTOU window exists between check and use; files are small.)
-- `withFileMutationQueue(filePath, fn)`: per-file (realpath key) FIFO promise chain; a global
-  `mutationRegistration` chain serializes queue registration. Different files run in parallel.
-- `truncateTail(text, maxLines, maxBytes)`: keeps the LAST N lines within N bytes; on truncation spills
-  the FULL text to `os.tmpdir()/pi-web-bash-*.log` and returns a note with the path.
+## System-prompt resolution
 
-**read_file**: 2MB cap, 1-based `offset`, `limit` clamped 1..2000 (default 400), `N| ` line prefixes,
-"(more lines; use offset)" hint. **Refuses image files** (extension-sniffed PNG/JPEG/GIF/WebP/BMP):
-reading an 800KB photo as text turns base64 into ~120k tokens; it errors with a pointer to read_img.
+- The hub and `GET /api/pi/system` share `lib/system-prompt.mjs`. `projectDir` is `PI_WS` or the parent of `PI_DIR`. Set `PI_WS` for worktrees where that parent is not the workspace.
+- `projectNeedsTrust()` checks for a symlinked `.pi` or project resources: `settings.json`, `mcp.json`, `extensions`, `skills`, `prompts`, `themes`, `SYSTEM.md`, or `APPEND_SYSTEM.md`. `isProjectTrusted()` walks up from the project directory for `.pi/trust.json` entries and fails closed on unreadable trust data.
+- `effectiveSystemPrompt()` uses the first eligible file below. Each file has a 1 MB content cap.
 
-**read_img** (2026-12-12): the correct way to view an image. Downscales so the longest edge ≤ `maxEdge`
-(default **1568**, override with **`PI_WEB_READ_IMG_MAX_EDGE`**) via `@silvia-odwyer/photon-node` — the
-same WASM decoder pi-coding-agent bundles into its binary (Lanczos3). Handles JPEG/PNG/WebP/GIF identically
-on Windows/macOS/Linux/CI; lazy-imported so a broken install degrades to the pure-JS PNG codec (
-`zlib`-only decode → box-resize → re-encode). No Python, no OS tools. Returns a REAL image content block
-(JPEG q80, or PNG for PNGs) plus a one-line note ("2000x1200 → 1568x941, `photon-wasm`, ~1968 tokens").
-`maxEdge`/`quality` args; **turn resizing off with `PI_WEB_READ_IMG=0`** (or `resize:false` per call) — bytes
-then ship untouched (cheaper call, NOT cheaper tokens). Header-only dimension sniffing
-(PNG/JPEG/GIF/WebP/BMP) needs no decode. pi-ai itself only carries the *schema* for image resize
-(`model-schema.js` `ModelImageInputLimits`) — nothing in the agent chain decodes/resizes, which is why this
-tool does it server-side. ~120k → ~2k tokens. Test: `npm run test:read-img`.
+  | Priority | Candidate | Trust |
+  |---|---|---|
+  | 1 | `agentDir/WEB_SYSTEM.md` | Web-only override; no project trust gate |
+  | 2 | `projectDir/.pi/SYSTEM.md` | Subject to project trust |
+  | 3 | `agentDir/SYSTEM.md` | Global fallback |
 
-**write_file**: 2MB content cap, `createDirs` opt-in mkdir -p, ENOENT → actionable retry hint; runs
-inside the mutation queue.
+- The web path does not read `APPEND_SYSTEM.md`.
+- Without an eligible prompt file, the resolver composes a built-in prompt with `preamble`, `tools`, `rules`, `docs`, and `cwd` sections.
+- `/api/pi/system` returns the file candidates with server-computed `wins` flags. `effective.text` is the exact selected prompt; `effective.source` is `file` or `builtin`.
+- Test: `npm run test:sysprompt`.
 
-**edit** (port of pi's edit + hardening):
-1. Argument repair (**hardened 2026-10-21 — recovers the maintainer's own live failures**): accepts
-   `edits` as a JSON string (single- AND double-encoded `{"edits":...}` wrappers), a single object, or
-   the legacy flat `{oldText,newText}` on params; `edits[i]` may be a JSON string (parsed) or a bare
-   old-text string (treated as a deletion); numeric/boolean entries coerced; `path` recovered from
-   top-level `file|file_path|filePath` aliases, an object `{path}`, or `edits[].path` (rejects entries
-   carrying DIFFERENT paths); strips stray keys; alias normalization `old_string/new_string` etc.
-   Every recovery is reported as `Repaired malformed call:` notes in the result; empty/missing
-   `oldText` fails EARLY with actionable guidance (prepend pattern / use write_file).
-2. `assertInsideRoots(mustExist)` + 10MB cap; read → BOM strip → CRLF detect → normalize to LF.
-3. Candidate match FORMS (each must still be unique + non-overlapping): as-is → line-number-prefixes
-   stripped (`N| ` / `N: `) → backslashes collapsed → both. Fuzzy match normalizes NFKC, trailing
-   whitespace, curly quotes/dashes/nbsp; when fuzzy matched, unchanged lines are preserved verbatim from
-   the original (`applyReplacementsPreservingUnchangedLines` groups replacements by line ranges).
-4. LINE-FUZZY fallback: per-line trimmed comparison, sliding window, exactly ONE hit required per edit
-   (ambiguous → reject with the line list), overlap check, bottom-up splice with **indent rebase**
-   (file's base indent wins; relative delta of the model's newText preserved; tabs ≈ 4 spaces).
-5. Failure error includes all attempt messages, whitespace-visualized first oldText line, and a
-   read_file-formatted excerpt near a possible anchor.
-6. Write-back restores BOM + original CRLF; `details` carries jsdiff context diff, unified patch,
-   `firstChangedLine`, `matchForm`. No-op (identical content) is an error.
+## Extension loader
 
-**attach + hydration (2026-10-24)**: `/ws/agent` `{type:"attach"}` and `AgentHub.attach()` HYDRATE first —
-`attach()` awaits `_ensureEntry()` before it builds the state snapshot, so a session whose entry was
-created by an earlier attach/prompt/raced store read can never ship an empty window. `entry.hydrated`
-is the flag: `getSession(id, {messages})` sets it (the caller asserts the transcript), `_ensureEntry()`
-sets it after a successful store load, and a store miss sets it WITHOUT retrying per call. Hydration only
-fills an entry that has no non-system messages — a live transcript is never overwritten — and a store
-*error* leaves the flag false so a later call retries. Regression suite: `npm run test:hydration`.
+- `server.mjs`: `loadPiExtensions()` stages `AGENT_DIR/extensions/*.{ts,js}` under `data/ext-loader/extensions/` and dynamically imports the files.
+- The stage contains an `@earendil-works/pi-coding-agent` shim. Its `index.mjs` exports `defineTool = t => t`.
+- `stageRuntimeModules()` links the packaged `runtime/node_modules` tree: junction on Windows, directory symlink elsewhere, copy as fallback. The default tree contains a minimal `pi-ai` package with esbuild-bundled `Type`; there is no separate `typebox` directory. OpenAI and the full pi runtime stay in the server bundle. `PI_WEB_RUNTIME_MODULES` can select a fuller resolver tree.
+- `mod.default(pi)` gets a proxy. `registerTool` adds tools to `extensionTools` with `_from`, `cwd`, and `agentDir`. Unsupported `pi.*` operations return a no-op that warns on each call.
+- Boot does not await extension loading. An early `/api/exec/tools` can omit extension tools; import failures are reported via `extensionErrors`.
+- Extensions are trusted executable code, as in the pi TUI. They are not sandboxed.
 
-**bash**: spawn `BASH_PATH -c <cmd>` (verified constant path; `PI_WEB_BASH_SHELL` override), cwd =
-WORKSPACE_DIR, env = `getShellEnv()` (prepends PI bin dir, bash's dir — msys DLL resolution — and the
-running node's dir to PATH). Two sinks per stream: RAW-BYTE spill file (≤256MB, best-effort) and a
-StringDecoder ring tail (last 256KB, decoder carries multibyte across chunks). `pushPartial()` throttles
-`onUpdate` snapshots to 250 ms (first byte forced; harder 100-line/16KB cap). `waitForChildProcess()`
-(port of pi's): resolves on exit only after stdout/stderr end OR fall 100ms-idle (re-armed per chunk)
-— a detached descendant can't hang or lose its tail; single finalize guard. Abort/timeout (per-call
-`timeout` seconds, server clamp 600s) → `killProcessTree` via System32 `taskkill /F /T /PID` (PATH-
-independent, detached, errors consumed). Output sanitized of C0/UTF-8-ambiguous control chars.
-Non-zero exits are NOT errors (`exit <code>` + details.exitCode); spawn-fail/timeout/abort →
-`isError:true` with partial output. Spill deleted when the inline tail is complete.
+## Builtin tools
 
-No `ls` builtin — bash covers listing (mirrors pi's default tool set; an unadvertised-but-registered
-tool gets used without steering is the stated rationale).
+### Shared helpers in `server.mjs`
 
-**forkSession/rewriteSession** (2026-10-22, message fork/rewrite): `forkSession(id, keepCount)` clones messages[0..keepCount) into a NEW session (new uuid, `forkedFrom` lineage in the mirror header, immediate persist, self-hydrates cold sessions via the `loadMessages` store accessor) — the original is untouched; `rewriteSession(id, keepCount)` truncates in place (idle only, drops queued steering, forced persist, `broadcastState()` so every attached device resyncs via a full state frame). The client UsageBar is message-derived: forks inherit copied usage, rewrites drop removed usage — no counter migration needed. Mirror metadata now carries `version:1` + optional `forkedFrom` (pi's own session format is a v3 id/parentId TREE — session-format.md — which the linear mirror intentionally does not adopt; the UI preserves abandoned paths by forking before editing non-tail messages). WS: `{type:"fork"|"rewrite", id, keepCount}` → `{type:"forked"|"rewritten", id, …}`.
+| Helper | Contract |
+|---|---|
+| `normalizePathArg()` | Removes wrapping quotes or backticks, including curly quotes. Expands `~`, rewrites Git Bash `/c/...` paths, and collapses over-escaped backslashes. |
+| `assertInsideRoots(path, {mustExist})` | Resolves relative paths from `WORKSPACE_DIR`. Realpaths the nearest existing ancestor and requires containment in the realpathed workspace or agent directory. Rejects symlink and `..` escapes. A check-to-use race remains. |
+| `withFileMutationQueue(filePath, fn)` | FIFO per realpath. `mutationRegistration` serializes queue registration. Different files can mutate in parallel. |
+| `truncateTail(text, maxLines, maxBytes)` | Keeps the last lines within the byte cap. On truncation, spills the full text to `os.tmpdir()/pi-web-bash-*.log` and reports the path. |
 
-**compactSession** (2026-10-22, pi /compact parity): cut point = backwards chars/4 estimate walk to keepRecentTokens (default 20000), advanced past toolResults (call/result integrity); span starts after any previous `isCompactionSummary` message (iterative folding); `serializeConversation()` (thinking omitted, tool results ≤2000 chars + marker); summary via the injected `summarize` dep (server.mjs: throwaway Agent on the session model, thinkingLevel off, structured Goal/…/Critical Context prompt) — the summary message is a user-role message flagged `isCompactionSummary` and carries no usage (UsageBar totals drop to the kept tail). Pre-compact mirror backup via `backupMirror` → `data/tmp/precompact/. Guards: idle-only, `entry.compacting` rejects prompt/steer/fork/rewrite. `mutateEpoch` bumped (queued prompts dropped). WS `{type:"compact"}` → `{type:"compacted"}`.
+### Read and write
 
-**fetch**: server-side GET for web pages (2026-10-22). Same SSRF machinery as the LLM proxy:
-`proxyTargetBlocked(hostname)` depth-1, `llmAgent` dispatcher (its `connect.lookup = proxyLookup`
-validates EVERY resolved address, depth-2), and a manual redirect loop (≤5 hops) that re-checks
-protocol + hostname per hop (redirect:"follow" would hop unvalidated). Body read capped 3MB
-(streamed `for await` + cancel — hostile huge bodies never balloon memory). HTML (by content-type
-or `<` sniff) → `stripBoilerplate()` from the vendored `lib/hp2.mjs` (ws/boilerplate-htmlparser2
-prototype: per-domain content selectors, token-matched chrome dropping — 'SharedPageLayout' never
-matches a 'share' hint — code-fence protection); JSON/text verbatim; `raw:true` skips conversion;
-empty strip falls back to the raw body. Inline output = first 50KB (HEAD, not bash's TAIL — web
-content reads from the top); anything larger (or a 3MB-truncated body) SPILLS to
-`data/tmp/fetch/<slug>-<ts>.md` (slug = hostname+path; 7-day prune on spill) and the result text
-returns the path so `rg`/`read_file` can extract sections. Non-2xx statuses are content (model
-reacts), not errors; invalid URL/protocol/blocked/timeout/abort → `isError:true`. Timeout default
-20s, clamp 60s, wired to the tool `signal`. Test: `tests/fetch-tool.test.mjs` (SSRF blocks
-deterministic; the positive path is network-dependent, like the security suite's public checks).
+- **`read_file`:** 2 MB cap. `offset` is one-based; `limit` defaults to 400 and clamps to 1–2000. Lines have `N| ` prefixes and a continuation hint when needed. PNG, JPEG, GIF, WebP, and BMP extensions are refused with a pointer to `read_img`.
+- **`read_img`:** Returns an image content block and a note with dimensions, decoder, and estimated tokens. It sends PNG for PNG input and otherwise defaults to JPEG quality 80 when encoding. Images are resized to a longest edge of 1568 by default. `maxEdge` and `quality` are per-call arguments; `PI_WEB_READ_IMG_MAX_EDGE` sets the default edge. `PI_WEB_READ_IMG=0` or `resize:false` sends original bytes.
+- **Image decoding:** `read_img` lazily loads `@silvia-odwyer/photon-node` for JPEG, PNG, WebP, and GIF with Lanczos3 resizing across platforms. If unavailable, the pure-JS PNG fallback uses `zlib` and box resizing. No Python or OS tools are required. Header sniffing reads PNG, JPEG, GIF, WebP, and BMP dimensions without decoding. pi-ai's `ModelImageInputLimits` is schema metadata, not a resizer.
+- **`write_file`:** 2 MB content cap. Uses the mutation queue. `createDirs` opts into recursive directory creation; `ENOENT` includes a retry hint.
+- Test: `npm run test:read-img`.
 
-## Exec bridge (`POST /api/exec/tool`)
+### Edit
 
-Always `tokenMatches` (even loopback — drive-by POST defense). Params coerced (JSON string → object;
-null/array → `{value}`). `PI_WEB_TOOLS` allowlist. Audit entry `{at, tool, params(≤300ch), outcome}`
-kept last 50, amended after execution, exposed via `/api/debug/state`.
+`server.mjs`: `builtinTools.edit` adapts pi's edit behavior and reports every repaired argument.
 
-- **Streaming path** (`body.stream && name === "bash"`): NDJSON `ReadableStream`; heartbeat `ping`
-  every 15s; `onUpdate` → `{type:"partial", partialResult}`; final `{type:"result"}`; abort signal =
-  `AbortSignal.any([AbortSignal.timeout(120000), client-disconnect signal])` — client disconnect kills
-  the process tree. The 120s hard cap applies to the non-streaming path too (`AbortSignal.timeout(120000)`),
-  which bounds bash BELOW its own 600s per-call clamp — the EFFECTIVE web cap via this bridge is 120s
-  (README's "web cap 600s" does not survive this wrapper). No explicit body limit on this route.
-- **Plain path**: `tool.execute(uuid, params, AbortSignal.timeout(120000))`; thrown errors return HTTP
-  200 with `{isError:true}` so the model's retry framing sees tool output (a bare success would read as
-  "edit worked").
+1. Accept `edits` as a single object, a JSON string with up to two encoded wrappers, or legacy flat `{oldText,newText}`. Repair JSON-string items, bare old-text deletions, numeric and boolean entries, and aliases such as `old_string` and `new_string`.
+2. Recover the path from `file`, `file_path`, `filePath`, a `{path}` object, or `edits[].path`. Reject conflicting paths and strip stray keys. Report repairs with `Repaired malformed call:`. Missing or empty `oldText` fails early with prepend or `write_file` guidance.
+3. Require an existing path inside the roots and cap reads at 10 MB. Strip the BOM for matching, detect CRLF, and normalize to LF.
+4. Try exact text, text without `N| ` or `N: ` prefixes, collapsed backslashes, then both repairs. Each edit must be unique and non-overlapping. Fuzzy matching normalizes NFKC, trailing whitespace, curly quotes, dashes, and nonbreaking spaces. `applyReplacementsPreservingUnchangedLines()` keeps unchanged lines verbatim.
+5. The line-fuzzy fallback compares trimmed lines in sliding windows. Ambiguity reports matching line numbers. Non-overlapping edits splice bottom-up, rebasing relative indentation onto the file's indentation with tabs treated as roughly four spaces.
+6. Match failures include attempted forms, a whitespace-visible first `oldText` line, and a `read_file`-style excerpt near a possible anchor. Reject no-ops. Restore the BOM and original line endings on write. `details` includes the context diff, unified patch, `firstChangedLine`, and `matchForm`.
 
-## Workspace file endpoints (picker)
+### Bash
 
-- `GET /api/ws/files`: `assertInsideRoots(mustExist)` → `hasDotSegment()` 403 (dotfile *segments*
-  rejected; the allowlist `isPromptViewPath()` permits `.pi` itself for listing and the three prompt
-  files) → `readdirSync(withFileTypes)`, dot-entries filtered (except allowlisted inside `.pi`), per-entry
-  stat (size/mtime), dirs-first name-sort. Paths returned workspace-relative `/`-separated; errors have
-  absolute paths stripped (`stripWs` → `~`).
-- `GET /api/ws/file`: **token always required** (file content is a secrets oracle for anything not
-  dot-prefixed). 8MB cap; `IMAGE_MIME` extension map → base64; text via 8KB NUL-sniff; binary → 400.
+- `server.mjs`: `builtinTools.bash` spawns the verified `BASH_PATH` with `-c` in `WORKSPACE_DIR`. `PI_WEB_BASH_SHELL` overrides the binary. `getShellEnv()` prepends the pi bin directory, the shell directory for MSYS DLL resolution, and the running Node directory to `PATH`.
+- Each stream has a best-effort raw spill capped at 256 MB and a `StringDecoder` ring retaining the last 256 KB. The decoder carries partial multibyte sequences across chunks.
+- `pushPartial()` sends the first update immediately, then throttles to 250 ms. Partial snapshots are capped at 100 lines and 16 KB.
+- `waitForChildProcess()` waits for process exit and stream end or 100 ms of stream inactivity. Chunks rearm the inactivity timer. One finalize guard prevents duplicate completion.
+- Abort or timeout calls `killProcessTree()`. Windows uses the absolute System32 `taskkill` path with `/F /T /PID`, detached, and consumes errors. See [Exec bridge](#exec-bridge) for the effective bridge timeout.
+- Output removes unsafe control characters. Nonzero exit codes are normal results with `exit <code>` and `details.exitCode`. Spawn failures, timeouts, and aborts yield `isError:true` with partial output. A spill is deleted when the inline tail is complete.
 
-## LLM proxy (`/api/proxy`)
+### Fetch
 
-`buildTarget()`: `?url=` (optionally + path suffix after the mount), decoded once. Protocol allowlist
-http/https. **SSRF guard (`proxyTargetBlocked` + `dottedFromInet`)**: rejects hostnames that are/become
-private, loopback, link-local (incl. cloud metadata 169.254.169.254), CGNAT, benchmark 198.18/15,
-multicast/reserved, `localhost`/`*.local`/`*.internal` — including **inet_aton forms** (`127.1`,
-`2130706433`, `0177.0.0.1`, `0x7f.1`), **IPv4-mapped IPv6** in all spellings (`::ffff:127.0.0.1`,
-`0:0:0:0:0:ffff:127.0.0.1`, `::ffff:7f00:1`), expanded IPv6 loopback/unspecified, and FQDN trailing
-dots — applied to the initial target AND every redirect hop. **Depth-2 — resolved-address
-validation (2026-10-21 commit review P2)**: `proxyLookup()` (the custom `dns.lookup` wired into the
-agent via `connect.lookup`) resolves with `all:true`, classifies EVERY resolved address through
-`ipAddressBlocked()` (loopback, RFC1918, CGNAT, link-local/metadata, ULA fc00::/7, fe80::/10,
-multicast, unspecified/0.0.0.0/8, IPv4-mapped/compatible, 6to4-embedded v4; unparseable → fail
-closed), rejects the connect when NOTHING allowed remains (error surfaces through the fetch's
-`cause` — `handleProxy` unwraps `err.cause.message` so the block reason is visible instead of a
-bare "fetch failed"), and PINS the allowed address(es) for the socket — `net.connect` uses exactly
-what the lookup returned (no second, unvalidated lookup); TLS SNI/cert still verify against the
-original hostname (the URL is never rewritten). A DNS name resolving to 127.0.0.1 (localtest.me,
-*.nip.io) is therefore rejected at connect; every redirect hop re-enters the same lookup.
-`ipAddressBlocked` is deliberately separate from `proxyTargetBlocked` — that function blocks
-IP-literal HOSTNAMES by design and would reject every resolved address. Accepted residual: NAT
-hairpin/DNAT (a public IP DNAT-ing to an internal host); env HTTP(S)_PROXY is irrelevant (per-request
-dispatcher, undici does not honor env proxies by default). Origin check: `origin ===
-new URL(c.req.url).origin` (Host-derived — kept as depth; the middleware browser-origin gate is the
-primary boundary now).
-`linkAborts()`: client `req.raw.signal` + incoming `aborted` + outgoing premature `close` → one
-AbortController. `passRequestHeaders()` drops hop-by-hop + `cookie` + `x-pi-web-token` + others, forces
-`accept-encoding: identity`. Body buffered via `c.req.arrayBuffer()` (≤25MB per `MAX_INBOUND`).
-`undiciFetch` with a pinned `UndiciAgent` (16 connections, pipelining 1, keepAlive 30s, connect
-timeout 30s, **headersTimeout/bodyTimeout 0** so SSE can stream forever). **Redirects are followed
-MANUALLY** (max 5 hops): each hop re-applies the protocol allowlist + `proxyTargetBlocked`, and a
-**cross-host hop strips `Authorization`** from the forwarded headers (spec-fetch behavior; the proxy
-otherwise forwards caller auth to the first hop BY DESIGN — that is how provider keys reach the
-upstream). 303 (and 301/302 on POST) downgrade to GET without a body.
-`pinAndPipe()`: manual `ReadableStream` pulling `upstream.body`; **stall watchdog** every 5s — no bytes
-for `PROXY_IDLE_MS` (150s) → `reader.cancel` + `controller.error("upstream stalled")`; abort → cancel +
-close. `passResponseHeaders()` drops `set-cookie` etc., forces `no-cache, no-transform` +
-`x-accel-buffering: no`. No `Access-Control-Allow-Origin` is added (same-origin use only).
+- `server.mjs`: `builtinTools.fetch` performs a server-side GET using the [LLM proxy's target, DNS, and redirect safeguards](#llm-proxy).
+- Streams at most 3 MB, then cancels the body. HTML is detected by content type or an opening `<`. `lib/hp2.mjs`: `stripBoilerplate()` uses domain-specific content selectors, token-based chrome removal, and code-fence protection.
+- JSON and text pass through. `raw:true` disables conversion. An empty extraction falls back to the raw body.
+- Returns the first 50 KB inline. Larger output, or a body truncated at 3 MB, spills to `data/tmp/fetch/<slug>-<ts>.md`. The slug uses the hostname and path. Spilling prunes files older than seven days and returns the saved path for further reading.
+- Non-2xx status responses are content. Invalid URLs, disallowed destinations, timeouts, and aborts produce `isError:true`. The timeout defaults to 20 s, clamps at 60 s, and honors the tool signal.
+- Test: `tests/fetch-tool.test.mjs`. The positive fetch case requires network access.
+
+## Exec bridge
+
+- Auth: see [Endpoints](#endpoints). `server.mjs` applies the `PI_WEB_TOOLS` allowlist and uses the same tool objects as the hub.
+- Params may be a JSON-encoded object. Null and arrays are wrapped as `{value}`.
+- `execAudit` retains the last 50 `{at, tool, params, outcome}` entries. `params` is capped at 300 characters; `outcome` is updated after execution.
+- Both paths have an effective **120 s** timeout, including bash.
+
+| Path | Behavior |
+|---|---|
+| Streaming (`body.stream && name === "bash"`) | NDJSON `ReadableStream`. Sends `ping` every 15 s, `{type:"partial", partialResult}` updates, and a final `{type:"result"}`. Combines timeout and disconnect signals; disconnect kills the process tree. |
+| Plain | Calls `tool.execute(uuid, params, AbortSignal.timeout(120000))`. Thrown tool errors return HTTP `200` with `isError:true` so the model sees a failed tool result. |
+
+## Workspace file endpoints
+
+- `GET /api/ws/files`: `assertInsideRoots()` requires an existing directory. `hasDotSegment()` rejects dot segments with `403`; `isPromptViewPath()` permits listing `.pi` itself and viewing the allowlisted prompt files. `readdirSync({withFileTypes:true})` drops other dot entries. Each entry includes size and mtime and is sorted by name, directories first.
+- Listing paths are workspace-relative with `/` separators. `stripWs()` replaces absolute workspace paths with `~` in errors.
+- `GET /api/ws/file`: 8 MB cap. `IMAGE_MIME` identifies image extensions and returns base64. Other files use an 8 KB NUL sniff; binary content gets `400`.
+- See [Endpoints](#endpoints) for route-specific auth.
+
+## LLM proxy
+
+### Target and connection checks
+
+- `server.mjs`: `buildTarget()` decodes `?url=` once and can append the path suffix after the mount. Only HTTP and HTTPS are accepted.
+- `proxyTargetBlocked()` and `dottedFromInet()` reject private, loopback, link-local, metadata, carrier-grade NAT, benchmark, multicast, and reserved targets. They also reject `localhost`, `.local`, and `.internal` names.
+- Host checks normalize legacy numeric IPv4 forms, IPv4-mapped IPv6, expanded loopback and unspecified IPv6, and trailing DNS dots. The same checks apply to every redirect.
+- `llmAgent` installs `proxyLookup()` as `connect.lookup`. It resolves with `all:true` and filters every result through `ipAddressBlocked()`. Address checks cover loopback, private and shared ranges, link-local, ULA, multicast, unspecified ranges, mapped or compatible IPv4, and 6to4-embedded IPv4. Unparseable addresses fail closed.
+- If no allowed address remains, the connection fails. `handleProxy()` unwraps `err.cause.message` to surface the reason. The connection uses only the allowed lookup results, not a second DNS lookup. TLS SNI and certificate checks still use the original hostname.
+- Keep hostname and resolved-address classification separate: rules for literal hosts are not a substitute for checking each address returned by DNS.
+- Residual risk: a public IP may route internally through NAT hairpinning or DNAT. The per-request Undici dispatcher does not use environment-proxy settings by default.
+
+### Forwarding and streaming
+
+- `handleProxy()` checks a supplied Origin against `new URL(c.req.url).origin`. This host-derived check supplements the common browser-origin gate. No `Access-Control-Allow-Origin` header is added.
+- `linkAborts()` combines the request signal, incoming `aborted`, and premature outgoing `close` in one controller.
+- `passRequestHeaders()` removes hop-by-hop headers, cookies, and `x-pi-web-token`, among others. It forces `accept-encoding: identity`. The inbound body is buffered under the 25 MB `MAX_INBOUND` limit.
+- `undiciFetch` uses a pinned agent: 16 connections, pipelining 1, 30 s keep-alive and connect timeout. Header and body timeouts are disabled for SSE.
+- Redirects are manual, with at most five hops. Recheck protocol and host on each hop and resolve through the same guarded dispatcher. The initial request forwards caller `Authorization` by design; a cross-host redirect removes it. A `303`, or a `301`/`302` on POST, changes the method to GET and drops the body.
+- `pinAndPipe()` streams `upstream.body` through a `ReadableStream`. Its watchdog checks every 5 s and cancels the reader with `upstream stalled` after `PROXY_IDLE_MS` without bytes, 150 s by default. Abort cancels the reader and closes the stream.
+- `passResponseHeaders()` drops `set-cookie` and other excluded headers. It sets `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no`.
 
 ## Static serving
 
-`getIndexHtml()`: injects manifest-hashed `/assets/app-*.js|.css` into index.html, cached by
-manifest mtime. Catch-all `app.get("*")` (registered AFTER all /api routes): decodes the path,
-rejects `api` prefixes, resolves under PUBLIC (prefix containment, not realpath), ETag
-`W/"size-mtime"` with 304 support, `Cache-Control: no-cache`, serves precompressed `.br`/`.gz` for
->2KB files when the client accepts. Quirk: a `body2()` helper is defined and called but its return
-value ignored, then identical logic repeated (double reads) — dead code.
+- `server.mjs`: `getIndexHtml()` injects manifest-hashed JS and CSS asset names into `index.html`. It caches the rendered page by manifest mtime and serves it with `no-cache`.
+- `app.get("*")` is registered after the API routes. It decodes the path, rejects API prefixes, and requires prefix containment under `PUBLIC`. This is not a realpath check.
+- Static files use weak `W/"size-mtime"` ETags, `304` handling, and `Cache-Control: no-cache`. Files over 2 KB can use precompressed `.br` or `.gz` variants if accepted.
 
-## Session worker store (`session-worker.mjs`)
+## Session worker store
 
-JSONL: line 1 = metadata, remaining lines = messages. Worker holds an in-memory `cache` (id →
-{metadata, messages}); first `list/get/put` triggers `loadFromDisk()` (reads all `*.jsonl|*.json` in
-`sessionsDir`, skips corrupt). `putOne` is **serialized per id** through a promise chain and writes a
-**unique** `.tmp` (timestamp+rand) before rename — the parentPort handler is async, and with the hub
-persisting every turn while browsers push `/ws/sync` puts, two overlapping puts for the same id used
-to race on the shared `.jsonl.tmp` path (rename → ENOENT, breaking sync — fixed 2026-10-21). Failed
-writes clean their tmp; boot deletes stale `.tmp` leftovers; `delOne` drops the chain. Corrupt files
-are skipped on load. `SESSION_ID_RE = /^[A-Za-z0-9_-]{1,80}$/` gates ids on both threads. Main thread
-wraps ops in `storeOp()` (promise map keyed by a monotonically increasing id; worker replies
-resolve/reject).
+- `session-worker.mjs`: JSONL starts with metadata, then one message per line. The worker caches `{metadata, messages}` by ID.
+- The first `list`, `get`, or `put` calls `loadFromDisk()`. It reads `*.jsonl` and `*.json` from `sessionsDir`, skips corrupt files, and cleans up stale `.tmp` files.
+- `putOne()` serializes writes per ID. Each write uses a unique timestamp-and-random temp path, then renames it into place. Failed writes clean their own temp files. `delOne()` drops the per-ID chain.
+- `session-id.mjs`: both threads enforce `SESSION_ID_RE` (`^[A-Za-z0-9_-]{1,80}$`).
+- `server.mjs`: `storeOp()` assigns a monotonically increasing request ID and resolves or rejects the matching pending promise on worker reply.
 
-## `/ws/sync` hub (`syncConn`)
+## `/ws/sync` hub
 
-Client set with per-client `watch` set; 20s ping/pong liveness sweep (`terminate` + drop on missed
-pong). Inbound (`MAX_INBOUND` size guard): `list` (1s cache), `put` (id regex; accepts native `{jsonl}`
-or the browser's legacy `{data:{messages...}, metadata}` — converted line-by-line, counted in
-`legacySyncPuts` for shim removal), `get` (returns `{jsonl, metadata, data:{messages}}`), `watch`
-(add + immediate `pushWatched`), `delete`. After put: `broadcastSessions()` (300ms-coalesced,
-invalidates `listCache`) + `pushWatched(id)` to watchers — same body shape as the explicit `get`
-branch (`{type:"session", id, data:{messages}, metadata, jsonl}`; before 2026-10-21 `pushWatched`
-serialized `data: j.data` which was undefined, so watched updates carried NO body). Backpressure-aware
-via `MAX_BUFFERED` 4MB.
+- `server.mjs`: `syncConn` maintains clients and their per-client watch sets. A 20 s ping/pong sweep terminates missed-pong clients. Inbound frames obey `MAX_INBOUND`; outbound delivery respects the 4 MB `MAX_BUFFERED` threshold.
 
-## Runtime status frames (fable5, 2026-10-21)
+| Input | Behavior |
+|---|---|
+| `list` | Lists metadata through the 1 s cache. |
+| `put` | Validates the ID. Accepts `{jsonl}` or legacy `{data:{messages}, metadata}`. Converts legacy messages line by line and increments `legacySyncPuts`. |
+| `get` | Returns `{type:"session", id, data:{messages}, metadata, jsonl}`. |
+| `watch` | Adds the ID to the watch set and calls `pushWatched()` immediately. |
+| `delete` | Deletes the stored session. |
 
-The hub tracks an in-memory runtime per session (status/startedAt/turn/currentTool/lastText/
-pendingPrompts); boundaries + assistant message_end fire `onRuntimeChange` → `sendRuntime()` pushes
-`{type:"runtime", runtime:{...rt, clients}}` to ALL syncClients IMMEDIATELY (no coalesce/cache — the
-client applies it outside its 5s throttle, seq-guarded: stale seq dropped, idle deletes the entry,
-MAX-seq idle from discard()). `enrichedSessions()` embeds NON-IDLE runtime (idle = absence) into
-`/ws/sync` sessions frames and `GET /api/sessions`. Memory-only: a restart leaves everything idle.
+- After `put`, `broadcastSessions()` invalidates `listCache` and coalesces list broadcasts over 300 ms. `pushWatched(id)` sends watchers the same session frame shape as `get`.
 
-## Server-side agent hub (`agent-hub.mjs`, non-default path)
+### Runtime status frames
 
-**retry / auto-retry (2026-10-23, user request)**: `hub.retry(id, {reason})` resumes a FAILED
-run at the failure point instead of re-sending the prompt. `_dropFailedTail()` pops the trailing
-assistant message(s) with `stopReason` `"error"`/`"aborted"` plus toolResults left orphaned by
-them and repairs a half-finished tool call (dangling `toolCall` without `toolResult` — the same
-repair `prompt()` does), then `agent.continue()` re-issues the failed model call against the SAME
-transcript: the user turn stays exactly once and completed tool calls are NOT re-run. Fallback
-when the tail is an assistant message: re-send the last user turn, dropping it first so it is
-never duplicated. `dropped === 0` → `{ok:false, reason:"nothing to retry…"}` (never regenerates a
-healthy turn); guarded by promptLock + idle/not-compacting. Versions are untouched, so an ✎ edit
-whose resubmit failed keeps its parked delta (`data/sessions/<id>.versions.jsonl`). WS
-`{type:"retry"}` → ack `{type:"retried"}` (the run streams as normal agent events, like prompt).
-`hub.setAutoRetry({enabled, attempts=5, delayMs=3000, maxDelayMs=30000})` — the hub is
-constructed with this default ENABLED (2026-12-06 fix: it used to stay undefined = disabled
-until a WS client attached; REST prompts and peer child runs have no attach). The client
-still pushes its setting (`localStorage pi.autoRetry`, default ON) on every attach and
-overrides it. `_maybeScheduleAutoRetry()`
-runs from `agent_end` when `_isRetryableError(msg)` matches transient failures only
-(429/rate-limit/quota/overloaded, 5xx, ECONNRESET/ETIMEDOUT/"fetch failed"/socket hang up/…), NOT
-auth/context overflow. Default waits are **3s, 6s, 9s, 10s, 30s** (later attempts repeat 30s);
-custom base delays use exponential backoff. Jitter is 10–20% capped at 5s, and Retry-After wins up
-to 5 minutes. Arena guidance (2026-12-06): NVIDIA `queue max_wait_ms limit reached (current=X,
-limit=Y)` is an ADMISSION cap, not a Retry-After — the numbers are NOT parsed into a sleep; on that
-body the first 3s hop is skipped (first retry ~6s) so we do not immediately re-stampede the queue.
-A global in-flight LLM semaphore (`PI_WEB_LLM_CONCURRENCY`, default 2) bounds cross-session
-concurrency, since lockstep retries keep the router queue pegged. Same-turn retry is safe for this
-admission 503 (no generation started); mid-stream deaths drop the partial tail so tools are not
-re-executed. A dispatch `{ok:false}` or
-throw no longer kills the chain silently: it is logged and the next attempt is scheduled (stale chains
-after user actions are ignored). `entry.retryAttempts` caps the chain and resets on success/user action;
-runtime carries the actual countdown. Failure detection accepts `stopReason==="error"` OR a
-bare `errorMessage` (matching the peer path). Timers are cleared by abort/discard/shutdown/prompt/edit/manual
-retry. Tests: `tests/retry.test.mjs` (74 checks: exact Kimi overload messages, admission-cap semantics, dispatch recovery, no-attach default, concurrency cap).
+- `agent-hub.mjs` keeps runtime in memory: `status`, `startedAt`, `turn`, `currentTool`, `lastText`, and `pendingPrompts`. Lifecycle boundaries and assistant `message_end` call `onRuntimeChange`.
+- `server.mjs`: `sendRuntime()` immediately sends `{type:"runtime", runtime:{...rt, clients}}` to all sync clients. It bypasses list coalescing and caching. Sequence numbers distinguish stale updates; `discard()` sends an idle frame with the maximum sequence.
+- `enrichedSessions()` adds non-idle runtime to sync session lists and `GET /api/sessions`. Idle is represented by absence. A restart leaves all sessions idle.
 
+## Server-side agent hub
 
-Agent per session (**the DEFAULT chat path since 2026-10-21**); `getApiKey` reads `.pi/auth.json`
-server-side (keys never sent to clients); `persist()` → worker store. **The loop is fully server-side**:
-tools = `builtinTools + extensionTools` run IN-PROCESS via `getTools()` (same objects as the exec
-bridge), `systemPrompt = effectiveSystemPrompt()` (WEB_SYSTEM.md precedence), default model from pi
-`settings.json default_model` via `defaultModelId`. `prompt(sessionId, content, images)` repairs
-dangling toolCalls (Anthropic/OpenAI validity) and inlines composer images for queued follow-ups;
-`/ws/agent` attach ALWAYS ensures the hub session exists (fresh sessions have no store entry —
-`setThinkingLevel` was a crash on `entry.agent` before 2026-10-21). Events: every event seq-stamped +
-broadcast to `/ws/agent` clients;
-user-message ends persist immediately, others debounced 400ms with a 2s maxWait. **Steering** (2026-10-22):
-`prompt()` checks `isStreaming` BEFORE the promptLock (the lock serializes whole runs — the old in-lock
-queued path was effectively dead) and holds a mid-run send via `agent.steer()`: pi-agent-core injects
-it at the next turn boundary (after the current thinking/toolcall completes). Depth 1
-(`followUpCount`); pending state lives on the entry (`pendingPrompt` UI payload + the exact message
-object for reference-equality consumption tracking), is part of every state snapshot, and deltas go
-to all devices via `emitSteering()` (`{type:"steering"}` frames, buffered during attach like agent
-events). `cancelSteering()` clears pi's queue + entry tracking (✎ edit = cancel + client-side
-composer prefill; ✕ = cancel). A pending message survives abort/error and injects at the next run's
-start (pi's initial steering poll). `_writeSession`
-persists FULL message objects (2026-10-22 — the old `{role, content, timestamp}` projection stripped
-toolResult.toolCallId, so after a restart the rehydrated history produced `role:"tool"` messages
-without `tool_call_id` and nvidia NIM 400'd every prompt, permanently; error/stopReason/usage now
-survive restarts too). `getSession` runs restored messages through `normalizeRestoredMessages()` —
-re-links orphan toolResults to the preceding assistant's toolCall blocks in order, strips still-
-unmatched toolCalls, drops unmatchable orphans (idempotent; the one-time bulk repair script was
-removed once it had been run everywhere, 2026-10-25). `attach()` =
-subscribe-first: buffers events via a per-session `entry.buffer` hook while snapshotting (2026-10-21 —
-the old global broadcast swap was not reentrant), then delivers snapshot + buffered (dedup by seq).
-`prompt()` queues ONE follow-up while streaming (depth 2+ rejected). Eviction: idle >30min (flush
-first) or LRU beyond HOT_AGENT_CAP+5 — non-streaming sessions only, so a live run is never evicted.
-`flushAll()` exists for bulk flush; the shutdown path uses `shutdown()` (abort live runs + immediate
-persist per session) — wired to SIGINT/SIGTERM/SIGBREAK/stdin-close in server.mjs since 2026-10-21.
-`onEvents()` backs the SSE endpoint via the per-session subscriber Set (no swapping).
+### Core loop and attach
 
-## Data reduction on the agent path (`setDataReduction`, 2026-10-25 — contract)
+- `agent-hub.mjs` runs one agent per session. This is the default chat path. The model loop and tools stay server-side.
+- `server.mjs` wires `getTools()` to the in-process builtins and extension tools, `getApiKey` to server-side credentials, and `effectiveSystemPrompt()` to the shared resolver. `defaultModelId` comes from pi's `settings.json` `default_model`.
+- Hub events carry sequence numbers. `/ws/agent` broadcasts them; `onEvents()` exposes the same session through a per-session subscriber set for SSE.
+- `AgentHub.attach()` subscribes first. It buffers events on the entry while awaiting `_ensureEntry()` and building the snapshot. It then sends the snapshot and buffered events, deduplicating by sequence. Fresh sessions receive an initialized hub entry even without a mirror.
+- `_ensureEntry()` only fills a transcript with no non-system messages. It never overwrites a live transcript. A successful read or a store miss marks `entry.hydrated`; a read error leaves it false so a later call can retry. `getSession(id, {messages})` marks a caller-supplied transcript hydrated.
+- Attach and `getState()` carry the title independently of the message window. Cold hydration takes the stored title. If absent, the hub derives it once from the full initial transcript. Compaction preserves it.
+- Test: `npm run test:hydration`.
 
-The browser owns the image half of the data plan (see `docs/client.md` → "the composer's image
-pipeline"); the SERVER owns the stream half, because the deltas are pumped server-side. The pure,
-tested decisions live in `lib/thinking-flush.mjs` (`resolveStreamPolicy(kind, net, settings)`,
-`createThinkingGate`), `lib/stream-reduce.mjs` (the per-connection reducer) and
-`lib/data-reduction.mjs` (`coalesceTurn` — a library helper the bench and suites use; the SHIPPED bound is the gate's own `maxBytes`, see guarantee 2).
+### Steering
 
-**Status: IMPLEMENTED and OFF by default** (2026-10-25). `server.mjs`'s `agentConn` dispatch handles
-`setDataReduction` and stores the config on the CONNECTION (`ws.__reducer`); the delivery boundary is
-the per-socket loop in the hub's `broadcast()` callback, which runs `reducer.transform(msg)` per socket
-and sends whatever it returns (a frame, a truncated snapshot, an ARRAY of two frames, or nothing). A
-socket that never opts in keeps `enabled === false`, so that loop stays byte-for-byte the old one.
-Pure logic: `lib/stream-reduce.mjs`; suites: `tests/stream-reduce.test.mjs` (50 checks) and
-`tests/stream-reduce.e2e.mjs` (7 checks over a real socket), plus `tests/media-egress.e2e.mjs` for the
-media routes.
+- `prompt()` repairs dangling tool calls and inlines composer images for queued follow-ups.
+- It checks `isStreaming` before acquiring `promptLock`, which serializes whole runs. While streaming it accepts one follow-up via `agent.steer()` and rejects a second. `followUpCount` enforces depth one. The follow-up enters at the next turn boundary, after the current thinking or tool call.
+- `pendingPrompt` holds the payload and exact message reference used to track consumption. State snapshots include it; `emitSteering()` sends `{type:"steering"}` updates to all devices. Attach buffers these updates like other events.
+- `cancelSteering()` clears the agent queue and hub tracking. Without cancellation, a pending follow-up survives abort or error and is consumed at the next run's initial steering poll.
 
-Debug it on its own port:
+### Persistence and transcript changes
 
-```
-PORT=8899 PI_WEB_DATA_REDUCTION_DEBUG=1 npm start      # then open http://localhost:8899
-# Settings → Data use → Reasoning & stream: Paragraph / Turn end / None
-# one [data-reduction] line per block: modes · forwarded · dropped (bytes) · flushes
-```
+- `persist()` writes through the session worker. User-message ends persist immediately. Other writes debounce at 400 ms with a 2 s maximum wait.
+- `_writeSession()` preserves full message fields, including `toolCallId`, error, `stopReason`, and usage. Image bytes follow the separate [image retention](#image-retention) policy.
+- `getSession()` calls `normalizeRestoredMessages()`. It relinks orphan tool results to the preceding assistant's calls in order, removes still-unmatched calls, and drops unmatchable results. The normalization is idempotent.
+- Idle entries are eligible for eviction after 30 minutes, with a flush first, or by LRU beyond `HOT_AGENT_CAP + 5`. Streaming entries are never evicted. `flushAll()` supports bulk flush.
 
-### The frame (per connection, like `set-auto-retry`)
+| Method | Behavior | WebSocket |
+|---|---|---|
+| `forkSession(id, keepCount)` | Copies `messages[0..keepCount)` into a new UUID session. Loads a cold transcript via `loadMessages`, records `forkedFrom`, and persists immediately. Leaves the source untouched. | `fork` → `forked` |
+| `rewriteSession(id, keepCount)` | Idle-only in-place truncation. Clears queued steering, forces persistence, and uses `broadcastState()` to send a full resync. | `rewrite` → `rewritten` |
+| `compactSession()` | Idle-only iterative summarization. Backs up the mirror before replacing older history and retains the recent tail. | `compact` → `compacted` |
+
+- Fork and rewrite requests carry `id` and `keepCount`. Mirror headers carry `version:1` and optional `forkedFrom`. The mirror is linear; pi's own v3 format uses an `id`/`parentId` tree. Forking preserves a branch without changing the source mirror.
+- `compactSession()` walks backward using a characters ÷ 4 estimate and `keepRecentTokens` (default 20,000). It advances the cut past tool results to preserve call/result pairs. The span starts after any existing `isCompactionSummary`.
+- `serializeConversation()` excludes thinking and caps tool results at 2,000 characters plus a marker. The injected `summarize` function in `server.mjs` uses a throwaway agent on the session model, thinking off, and a structured prompt from Goal through Critical Context.
+- Compaction inserts a user-role `isCompactionSummary` message with no usage. `backupMirror()` writes under `data/tmp/precompact/`. While `entry.compacting` is set, prompt, steer, fork, and rewrite are rejected. Bumping `mutateEpoch` invalidates queued prompts.
+
+### Retry and auto-retry
+
+- `retry(id, {reason})` requires an idle, non-compacting session and takes `promptLock`. `_dropFailedTail()` removes trailing failed or aborted assistant messages and orphaned results. It repairs dangling tool calls.
+- `agent.continue()` resumes from the repaired transcript. Completed tool calls are not rerun. If the remaining tail requires a user turn, retry drops the last user message before resending it so it appears only once.
+- If no failed tail was dropped, retry returns `{ok:false, reason:"nothing to retry…"}`. It does not regenerate a healthy turn. Parked edit versions in `data/sessions/<id>.versions.jsonl` are untouched. WS `retry` acknowledges with `retried`; run events stream normally.
+- `setAutoRetry({enabled, attempts=5, delayMs=3000, maxDelayMs=30000})` configures the hub. It starts enabled, including for REST prompts and peers without an attach. Attach-time settings can override it.
+- `_maybeScheduleAutoRetry()` runs after `agent_end`. A failure can be `stopReason:"error"` or a bare `errorMessage`. `_isRetryableError()` selects transient cases such as rate limits, quota or overload responses, 5xx, resets, and timeouts. It excludes auth and context-overflow failures.
+- The default schedule in `agent-hub.mjs`'s auto-retry path is **3 s, 6 s, 9 s, 10 s, 30 s**; later attempts repeat the last step. Custom base delays use exponential backoff. Jitter is 10–20%, capped at 5 s. `Retry-After` takes precedence up to five minutes.
+- An admission response containing `queue max_wait_ms limit reached` describes a queue cap, not a retry delay. The scheduler does not use those numbers as a sleep and skips the first 3 s step. This admission failure means generation did not start; a mid-stream failure instead requires partial-tail cleanup.
+- A refused or thrown retry dispatch is logged and can schedule the next attempt. `entry.retryAttempts` caps the chain and resets on success or user action. Runtime reports the actual countdown.
+- Abort, discard, shutdown, prompt, edit, and manual retry clear timers. Stale chains are ignored.
+- Test: `tests/retry.test.mjs`.
+
+## Data reduction on the agent path
+
+- Stream reduction is off by default. `server.mjs`: `agentConn` handles `setDataReduction` and stores the reducer on `ws.__reducer`. The per-socket broadcast loop calls `transform()` before sending.
+- `lib/thinking-flush.mjs`: `resolveStreamPolicy()` selects per-kind policies; `createThinkingGate()` enforces them. `lib/stream-reduce.mjs` applies them per socket. `lib/data-reduction.mjs`: `coalesceTurn()` is a benchmark and test helper, not the live buffering bound.
+- Client-side image preparation is documented in [client.md](client.md).
 
 ```jsonc
 c→s { type: "setDataReduction", id, net: "wan", imageLevel: "medium", thinkingLevel: "paragraph",
       thinking: { mode, minBytes, maxBytes, maxLines, idleMs, maxHoldMs },
-      text:     { … }, tool: { … } }
+      text: { … }, tool: { … }, imageRetention: "server" }
 s→c { type: "data-reduction", id, ok: true, enabled, streamMode, kinds: { thinking, text, tool } }
 ```
 
-`src/ui/data-settings.ts` sends exactly this through the optional `agent.setDataReduction()` call
-(Settings → Data use); a connection that never sends it stays LIVE, and an unrecognised mode falls
-back to `off`, never to a stronger reduction.
+- A socket that never opts in receives live frames. An unknown mode falls back to `off`, never to stronger reduction. Unknown kinds use the thinking policy.
+- Each streaming block has one gate per kind: `thinking`, `text`, or `tool`. Gates reset at `message_start` and are dropped at `message_end`, `turn_end`, or `agent_end`.
+- `truncateStreamSnapshot()` produces a snapshot containing only text delivered so far, not a delta. Tool-call parts stay visible. `off` forwards every delta; `end` holds until the block ends. `message_end` always supplies full history.
+- `tool_execution_update` is limited to one update per `idleMs` and suppressed in `end` mode. Tool results, `message_end`, runtime, retry, and version frames pass unchanged.
+- A failed or aborted turn flushes held content before the failure frame. Runtime frames and pings continue while text is held. Steering stays available and flushes buffered text before the queued follow-up is injected.
+- Every gate emits on its own `maxBytes` cap, between 256 B and 8 KB by kind. `maxHoldMs` bounds visibility latency. Reduction does not change persisted history, `haveTo`, or sparse attach semantics. Media egress is handled separately.
 
-### Image retention (`imageRetention` in the same frame, 2026-10-28)
-
-`"server"` (default) writes the encoded blob under `data/media/<hash[0..1]>/<hash>`; `"browser"` keeps
-it in the in-memory LRU only, so the owning device re-uploads after a restart (the composer then shows
-the `type: "note"` frame "N image(s) are no longer on the server — re-attach them to resend").
-
-It is **per session, per attached requester** — `agentHub.setMediaRetention(sessionId, socketId, mode)`
-(the socket id comes from `socketId(ws)`, cleared on close via `clearMediaRetention`):
-
-* "browser" wins while ANY attached device asks for it (strictest first — the bytes are never written);
-* the session's last explicit choice is STICKY on the entry, so a phone that said "browser" is not
-  undone by its own disconnect;
-* a session nobody has an opinion about follows the process default (`setMediaPersist`, used by
-  `PI_WEB_*` setups and the POST route).
-
-Before this the flag was ONE process-wide boolean assigned from a per-connection frame: the last device
-to attach decided for every session on the server, and the value stuck after it left (external review
-I3). The upload route keeps its per-request `x-pi-media-retention` header, so the bytes and the hub's
-bookkeeping agree.
-
-**Persistence is redacted too** (external review I2): `_writeSession()` stores
-`{type:"image", mimeType, hash, bytes}` in the session file (bytes → the media store, honoured
-retention) and `_ensureEntry()` hydrates the hashes back to base64 at load, so the model path is
-unchanged. A session file therefore never carries image base64 — the old shape wrote ~0.75 bytes of
-base64 per image byte to disk (526 KB measured in one real session), whatever the retention said.
-`hub._writeSession`/`hydrateImages()` are covered by `tests/hub-hydration.test.mjs` §I2.
-
-### What the reducer does (`lib/stream-reduce.mjs`, one instance per connecting socket)
-
-* per kind (`thinking` | `text` | `tool`) keep ONE `createThinkingGate(policy)` per streaming block,
-  rebuilt at `message_start` and dropped at `message_end` / `turn_end` / `agent_end`;
-* a coalesced frame is a **TRUNCATED SNAPSHOT**, never a delta: the client renders
-  `state.streamingMessage = ev.message`, so the frame must carry exactly what has been delivered
-  (`truncateStreamSnapshot`); a `toolCall` part inside the snapshot is never hidden;
-* `mode: "off"` (level `none`) = today's behaviour: forward every delta, no state;
-* `mode: "end"` (level `turnEnd`) = forward nothing until the block ends; the complete text arrives with
-  `message_end`, which is history and is ALWAYS forwarded;
-* `tool_execution_update` is thinned to one frame per `idleMs` (the client renders tool output from the
-  RESULT message, so these are liveness hints) and dropped entirely in `end` mode;
-* `message_end` / tool results / `runtime` / `retry` / version frames pass through unchanged.
-
-### Guarantees (non-negotiable)
-
-1. **Always flush on error/abort** — a dying turn returns TWO frames (the held text, then the error)
-   so the reasoning that was in flight is still readable and the failure is never swallowed; and
-   `runtime` frames/pings keep flowing so a NAT/browser timeout cannot kill a quiet socket.
-2. **Per-connection memory bound**: every gate has a byte cap (`maxBytes`, 256B-8KB by kind) and a hard
-   visibility ceiling, and REACHING the cap EMITS the buffer — there is no unbounded growth to fall back
-   from (`coalesceTurn`'s own `capBytes`/live-fallback path exists as a library helper, but the shipped
-   reducer never buffers that far).
-3. **Nothing changes for history**: coalesced frames are still the same full snapshots, so the client's
-   IDB write-through, `haveTo` and the tail-first/sparse-attach model are untouched (a warm reopen stays
-   0 bytes). Do not redact or reshape transcript egress here — that is the media route's job.
-4. **Frames must clear the socket's deflate threshold** (`perMessageDeflate.threshold: 1024` in the
-   agent WSS): `ws` skips the compressor below it, and a 67-byte per-delta frame is the worst case. That
-   is why the thinking presets use `minBytes ≥ 1024` (the ANSWER keeps a deliberately small 128B floor,
-   so prose streams) with a soft idle rule + a hard visibility ceiling
-   (`maxHoldMs`) — measured, not guessed:
-
-   | stream policy | wire bytes | frames | first text |
-   |---|---|---|---|
-   | live (level `none`) | 23.2 KB | 346 | 0 ms |
-   | `paragraph` (level `paragraph`, wan) | 1.4 KB | 9 | +1.6 s |
-   | turn end (level `turnEnd`) | 0.2 KB | 1 | +13.8 s |
-
-   (`npm run bench:data` — now `ws-diag/data-reduction.bench.mjs`, i.e. a diagnostic, not a test —
-   prints the full table: images, streams, tool output, resize budget.)
-5. **Steering while buffering**: a steer that arrives mid-block must still be accepted (it is injected
-   after the current thinking/tool call completes). Hide nothing, drop nothing — the buffered text is
-   flushed first.
-
-### Numbers the hub must not "fix"
-
-* every gate emits at its own `maxBytes` (never grows without bound); thinking/tool frames ≥ the
-  deflate threshold, the answer's 128B floor is the one deliberate exception (prose latency beats a few
-  hundred bytes); `firstBytes` (64B thinking / 32B answer / 512B tool) releases the FIRST chunk
-  immediately so a coalescing policy still paints instantly;
-* thinking lighter on `lan` (256B floor, 0.8s idle), heavier on `metered` (1KB floor, 2.5s idle, 4s ceiling);
-* an unknown `kind` is treated as `thinking` (never as a silent no-op).
-
-## Subagents / peers (2026-10-31, plan-subagents.md M0–M2)
-
-A **peer** is a child agent the main agent delegates to: its own role prompt, its own narrowed tool set,
-its own session (so the user can open its transcript). It is NOT a new store or a second agent framework —
-`hub.spawnPeer()` creates a normal session with `role` + `parentSession`, and everything that already
-works on a session (attach, `/range`, IDB cache, versions, compaction, media redaction, retry, abort)
-works on a peer unchanged.
-
-| Piece | What it does |
+| Tuning point | Value or rule |
 |---|---|
-| `lib/peer-roles.mjs` | role files: `.pi/agents/<role>.md` + frontmatter (`name`, `description`, `tools`, `acceptanceRole`, `thinking`, `model`, `systemPromptMode`). `toolsForRole()` is the SECURITY boundary: a role can only narrow the process tool set, `acceptanceRole: read-only` is a hard floor (no write/edit/bash/…), and no peer ever gets `subagent`. Shipped: `reviewer`, `oracle`, `scout`, `worker`, `delegate`. |
-| `lib/peer-lifecycle.mjs` | the journal (`peer_started` / `peer_ended`), `peerStatusOf()` = pure f(journal, live agents), budgets (`checkPeerBudget` before an Agent exists), and the frozen tool-result schema (`status`, `peerId`, `sessionId`, `role`, `model`, `usage`, `error`, `summary`, `truncated`) with a UTF-8-safe 32 KB cap on `summary` only. `usage` is derived from the child's MESSAGES (never accumulated per event — `message_end` and `turn_end` carry the same numbers), and `peerId` is what every follow-up verb and the UI's transcript link address. |
-| `peer-supervisor.mjs` | owns lifecycle: child promises, the abort TREE, the caps, the heartbeat. `subagent.execute()` only does `await peers.wait(id)` — no hub lock is held across a child run (the deadlock the design review called out). A cancelled run's verdict beats the runner's (a stop must not be reported as "ok"). |
-| `peer-tools.mjs` | the server wiring: role files from disk (mtime cache, workspace overrides global), `toolsForSession(sessionId, meta)`, and the `subagent` tool. |
-| `agent-hub.mjs` | `spawnPeer`, `_runPeer`, `peersOf`, `remainingPeerBudget`, `controlPeer`, `closePeerJournal`, `_reconcilePeers`. |
+| Agent WSS deflate threshold | 1,024 B |
+| Coalescing floors | Thinking and tool policies target the deflate threshold where appropriate. Answer text uses a 128 B floor to favor latency. |
+| `firstBytes` | 64 B thinking, 32 B answer, 512 B tool. The first chunk is released promptly. |
+| LAN thinking | 256 B floor, 0.8 s idle |
+| Metered thinking | 1 KB floor, 2.5 s idle, 4 s visibility ceiling |
 
-**The tool** (`subagent`, one row per delegation): `action: run | list | status | stop | steer | retry`
-(+ `role`, `task`, `peerId`, `text`, `all`, `model`). `run` blocks until the peer finishes and streams
-progress into the parent's tool row via `onUpdate` (polled from the peer view). The parent gets the
-child's FINAL TEXT as a tool result — the child's messages never enter the parent's context (C2/C3).
+- Diagnose with `PORT=8899 PI_WEB_DATA_REDUCTION_DEBUG=1 npm start`. Debug lines report modes, forwarded and dropped bytes, and flushes per block.
+- Benchmark: `npm run bench:data` (`ws-diag/data-reduction.bench.mjs`). It reports image and resize budgets, stream latency and bytes, and tool-output reduction.
+- Tests: `tests/stream-reduce.test.mjs`, `tests/stream-reduce.e2e.mjs`.
 
-**Journal + boot reconcile (C18).** A spawn writes its journal entry to the parent's session metadata
-BEFORE the run starts (`metadata.peers`), including the child's `sessionId` as soon as it exists, so status,
-the transcript and `retry` all survive a restart. On load, `_reconcilePeers()`
-closes entries with no terminal state as `aborted` and, when the transcript still holds the unanswered
-`subagent` tool call, writes the tool result the model is waiting for. (`normalizeRestoredMessages`
-pass 3 usually strips that dangling call first — a provider 400 otherwise — in which case only the
-journal needs fixing, which is exactly the phantom-"running" bug the review found.)
+## Image retention
 
-**Status + control** (one view, one verb set):
+- `imageRetention` can travel in `setDataReduction` but is independent of stream reduction. `server` is the default. It writes encoded blobs under `data/media/<hash[0..1]>/<hash>`. `browser` keeps blobs only in the server's in-memory LRU. After a restart, missing blobs must be re-uploaded; the hub sends a `type:"note"` asking the user to re-attach the affected images.
+- `agent-hub.mjs`: `setMediaRetention(sessionId, socketId, mode)` records each attached requester's preference for that session. `server.mjs` identifies the socket with `socketId(ws)` and calls `clearMediaRetention()` on close.
+- `browser` wins while any attached requester asks for it. The last explicit session choice remains on the entry after disconnect. Without a session preference, the process default set by `setMediaPersist()` applies.
+- The upload route honors per-request `x-pi-media-retention`.
+- `_writeSession()` saves image references as `{type:"image", mimeType, hash, bytes}`, not base64. `_ensureEntry()` uses `hydrateImages()` to restore base64 for the model when the blob is available. The blob store honors retention independently of the transcript.
+- Tests: `tests/media-egress.e2e.mjs`, `tests/hub-hydration.test.mjs`.
 
-| Verb | WS | REST | Tool |
+## Subagents and peers
+
+- `agent-hub.mjs`: `spawnPeer()` creates a normal child session with its own role prompt and transcript. Metadata includes `kind:"peer"`, `parentSession`, and `peerRole`; ordinary sessions use `kind:"user"`.
+- Peers use the existing attach, `/range`, caching, versions, compaction, media, retry, and abort paths. The default `GET /api/sessions` and sync list exclude them; `?kind=all` includes them in the REST list.
+- See [architecture.md](architecture.md) for the peer module map.
+
+### Roles, isolation, and lifecycle
+
+- `lib/peer-roles.mjs`: `toolsForRole()` can only narrow the available tools. `acceptanceRole: read-only` excludes write, edit, bash, and other mutating tools. No peer receives `subagent`.
+- `peer-tools.mjs`: `toolsForSession()` applies the session's role. Roles come from `.pi/agents/<role>.md`; workspace files override global files and are cached by mtime. Invalid files are reported without aborting startup.
+- Role frontmatter supports `name`, `description`, `tools`, `acceptanceRole`, `thinking`, `model`, and `systemPromptMode`. Shipped roles are `reviewer`, `oracle`, `scout`, `worker`, and `delegate`. `/api/peer/roles` returns name, description, acceptance role, effective tool count, model, and source.
+- `peer-tools.mjs`: `subagent.execute()` awaits `peers.wait(id)` without holding a hub lock across the child run. `peer-supervisor.mjs` manages child promises, the heartbeat, and the abort tree. A cancellation verdict takes precedence over a successful runner result.
+- `lib/peer-lifecycle.mjs`: `peerStatusOf()` derives status from journal and live agents. `checkPeerBudget()` rejects excess work before constructing an agent. `PI_WEB_PEERS=off` removes the tool; `PI_WEB_TOOLS` remains the outer tool allowlist.
+
+| Budget | Limit |
+|---|---|
+| Delegation depth | 1; peers cannot spawn peers |
+| Concurrent peers | 3 per parent, 6 globally |
+| Lifetime spawns | 24 per parent session, journaled across restarts |
+| Wall time | 10 minutes per peer before any extension |
+| Work | 40 turns or 200,000 tokens per peer |
+
+- Exceeding a budget yields a terminal error result, not a pending run.
+- `spawnPeer()` records `peer_started` in the parent's `metadata.peers` before running the child, including the child session ID as soon as available. `closePeerJournal()` records `peer_ended`. The journal preserves status, transcript lookup, and retry across restarts.
+- On load, `_reconcilePeers()` closes unterminated entries as `aborted`. It adds a tool result only if the parent's unanswered `subagent` call still exists. If `normalizeRestoredMessages()` already removed that dangling call, only the journal needs reconciliation.
+
+### Tool contract
+
+- `subagent` actions: `run`, `list`, `status`, `stop`, `extend`, `steer`, and `retry`. Arguments include `role`, `task`, `peerId`, `text`, `all`, and an optional `model`.
+- `run` waits for completion and polls the peer view to emit progress through `onUpdate`. The parent gets the child's final text in the result, not its transcript.
+- The result schema in `lib/peer-lifecycle.mjs` is `{status, peerId, sessionId, role, model, usage, error, summary, truncated}`. Only `summary` has the UTF-8-safe 32 KB cap. Usage is derived from child messages, not counted from repeated lifecycle events.
+- Use `peerId` for control operations and associated transcript lookup.
+
+### Peer status and control
+
+REST paths below are relative to `/api/agent/session/:id`.
+
+| Verb | WebSocket | REST | Tool action |
 |---|---|---|---|
-| snapshot | `{type:"peers"}` → `{peers, budget}` (also delivered right after `state` on attach) | `GET /api/agent/session/:id/peers` | `subagent({action:"status"})` |
-| stop / stop-all | `{type:"peer", action:"stop"\|"stop-all", peerId}` | `POST …/peers/:peerId/stop` | `subagent({action:"stop", all?})` |
-| extend | `{type:"peer", action:"extend", peerId}` | `POST …/peers/:peerId/extend` | `subagent({action:"extend", peerId})` — after a wall-clock alarm, adds +10m to the SAME live peer (warning at T-60s, deadline alarm keeps running for a 60s response window, unanswered deadline still times out) |
-| steer | `{type:"peer", action:"steer", peerId, text}` | `POST …/peers/:peerId/steer` | `subagent({action:"steer"})` |
+| Snapshot | `{type:"peers"}` → `{peers, budget}`; also sent after attach state | `GET /peers` | `status` |
+| Stop / stop-all | `{type:"peer", action:"stop"\|"stop-all", peerId}` | `POST /peers/:peerId/stop` | `stop`, optionally `all:true` |
+| Extend | `{type:"peer", action:"extend", peerId}` | `POST /peers/:peerId/extend` | `extend` |
+| Steer | `{type:"peer", action:"steer", peerId, text}` | `POST /peers/:peerId/steer` | `steer` |
+| Retry | `{type:"peer", action:"retry", peerId}` | `POST /peers/:peerId/retry` | `retry` |
 
-| retry | `{type:"peer", action:"retry", peerId}` | `POST …/peers/:peerId/retry` | `subagent({action:"retry"})` |
+- `controlPeer()` restricts mutations to the parent session. A peer's own socket is observe-only. Unknown peers and attempts to stop completed peers return explicit refusals.
+- Control reuses the hub's abort, steer, and retry operations. An extension adds 10 minutes to the same live peer. The supervisor warns 60 s before the deadline; the deadline still applies if nobody responds.
+- `peer-result` and `peers` replies report the resulting state. The parent's socket receives `{type:"peer", peer}` deltas at most once per 250 ms, except terminal changes are always sent.
+- Tests: `tests/peer-roles.test.mjs`, `tests/peer-lifecycle.test.mjs`, `tests/peer-supervisor.test.mjs`, `tests/subagent.test.mjs`, `tests/subagent-server.e2e.mjs`.
 
-Every verb maps to the SAME hub operation a session uses (`abort`/`steer`/`retry`) and is ACTOR-SCOPED:
-only the parent session may mutate a peer (a peer's own socket is observe-only), an unknown peer is a
-refusal with a reason, and stopping an already-finished peer is refused rather than a silent no-op.
-Replies echo the new status (`peer-result`, `peers`) so the UI never guesses. Deltas ride the parent's
-socket as `{type:"peer", peer}` frames (rate-limited ≤1/250 ms; terminal ones always).
+## Logging and graceful shutdown
 
-**Caps** (before an Agent is constructed, `PI_WEB_PEERS=off` removes the tool entirely): depth 1 (peers
-cannot spawn peers), 3 concurrent per parent, 6 globally, 24 spawns per parent session (cumulative, in
-the journal — a restart cannot reset it), 10 min wall clock, 40 turns / 200k tokens per peer. Over-budget
-is a terminal error result, never a hang. `PI_WEB_TOOLS` stays the outer per-tool gate.
+### Logs and instance records
 
-**Roles on disk**: `/api/peer/roles` lists them (name, description, acceptanceRole, effective tool count,
-model, source) so the UI can offer a picker; a workspace `.pi/agents/<role>.md` overrides the global one,
-and a broken file is reported, never fatal.
+- `server.mjs` wraps `console.log`, `console.warn`, and `console.error`. Each call keeps normal console output and appends to `<data>/logs/server-YYYYMMDD.log`. Override the directory with `PI_WEB_LOG_DIR`.
+- Records use `<ISO ts> [info|warn|error] <formatted args>`. `util.inspect` uses depth 4; continuation lines are indented. The fd stays open until day rollover. Writes are synchronous. WS and LLM stream payloads do not go through the logger.
+- `logBootMarker()` appends the boot identity. Boot output includes the live PID, daily log path, and stop commands. The session worker's console is not patched.
+- After listening, `lib/server-info.mjs` atomically publishes `<data>/server-<port>.json` with `kind`, `version`, `pid`, `port`, `bootId`, `startedAt`, `execPath`, `script`, and `cwd`.
 
-**Peers are not list entries** (C17): session metadata carries `kind: "user" | "peer"` (+ `parentSession`,
-`peerRole`), `GET /api/sessions` filters peers out by default (`?kind=all` includes them), and the sync
-broadcasts use the same filtered list — so a delegation never fills the sidebar or the client's IDB cache.
+### Stop CLI
 
-Covered by `tests/peer-roles.test.mjs` (33), `tests/peer-lifecycle.test.mjs` (42),
-`tests/peer-supervisor.test.mjs` (32), `tests/subagent.test.mjs` (45) and
-`tests/subagent-server.e2e.mjs` (17).
+- `npm run stop` runs `stop.mjs`. It reads the data-directory credential and calls `POST /api/server/shutdown`. `--port` and `--data-dir` select an instance.
+- The shutdown route uses the auth rules in [Endpoints](#endpoints). A complete `202` response carries `{accepted, pid, bootId}`. The handler schedules cleanup on the response's `finish` or `close` event, so closing the listener cannot cut off an in-progress acknowledgment.
+- `npm run stop -- --force` tries graceful HTTP first. The verified force-kill procedure is Windows-only; use graceful HTTP or a shutdown signal on other platforms.
+- On Windows, the fallback checks the per-port record and live process after HTTP failure or timeout. It verifies the Node executable, `server.mjs` command line, creation time within five minutes, and live boot ID when available. It refuses malformed, wrong-port, stale, or wrong-process records.
+- The fallback invokes absolute System32 `taskkill.exe` with `['/PID', pid, '/T', '/F']` and `shell:false`. It never kills by image name or port alone.
 
-## Logging + graceful shutdown / stop CLI (2026-11-22)
+### Graceful sequence
 
-**Tee logger** (top of server.mjs): `console.log/warn/error` are wrapped — the original prints to
-stdout AND a line lands in `<data>/logs/server-YYYYMMDD.log` (PI_WEB_LOG_DIR overrides) as
-`<ISO ts> [info|warn|error] <formatted args>` (util.inspect depth 4, continuation lines indented).
-The fd is opened once and reopened on day rollover; writes are SYNCHRONOUS (low volume — WS/LLM
-streams never go through console) so the shutdown sequence is on disk even if exit follows.
-`logBootMarker()` appends the boot identity. Console boot output ALSO prints the live PID, exact
-`npm run stop` / `--force` commands and concrete daily log path. The session worker's console is NOT
-patched (separate thread, negligible output).
+`server.mjs`: `shutdown(reason)` shares one idempotent promise across HTTP shutdown, `SIGINT`, `SIGTERM`, `SIGBREAK`, and stdin close when `PI_WEB_EXIT_ON_STDIN_CLOSE=1`. Duplicate triggers log and join. `PI_WEB_SHUTDOWN_TIMEOUT_MS` defaults to 15,000 ms and clamps to 1–120 s. It covers the entire cleanup, including worker termination. The watchdog logs the active stage and exits `1` on timeout.
 
-**Non-Ctrl+C controls:** after the listener starts, server.mjs atomically publishes
-`<data>/server-<port>.json` (`kind`, `version`, `pid`, `port`, `bootId`, `startedAt`, `execPath`,
-`script`, `cwd`) through `lib/server-info.mjs`. `npm run stop` invokes `stop.mjs`, which reads the
-same data-dir token and calls `POST /api/server/shutdown`. That endpoint is **loopback + local-Host
-only**, validates any browser Origin even under `PI_WEB_ORIGIN_GATE=off`, and always requires
-`x-pi-web-token` (localhost is NOT exempt; HTTP query tokens remain invalid). Its complete `202`
-response carries `{accepted,pid,bootId}`; shutdown is scheduled from the ServerResponse `finish`/
-`close` event, so `closeAllConnections()` cannot destroy the response before it flushes.
+1. Close the listener and all connections. Log elapsed time.
+2. Call `terminalHub.closeAll()` to kill shell trees and close terminal clients and WSS. Log the live count.
+3. Call `agentHub.shutdown()` to abort active runs and persist every hub session immediately.
+4. Drain `storePending` for up to five seconds. Await `sessionWorker.terminate()` and log completion.
+5. Remove the instance record only if its PID and boot ID still match. Log `PID record removed` when removed, then `complete in <ms>ms — bye`. Exit `0`.
 
-`npm run stop -- --force` tries graceful HTTP first. Only after failure/timeout does it verify the
-per-port record and LIVE Windows process (node executable, `server.mjs` command line, creation time
-within 5 min, live boot ID when available), then invoke absolute System32 `taskkill.exe` with argument
-array `['/PID',pid,'/T','/F']`, `shell:false`. It refuses malformed/wrong-port/stale/wrong-process
-records instead of guessing. There is deliberately no `taskkill /IM node.exe` and no killing by port
-alone. `--port` / `--data-dir` select a non-default instance.
-
-**Graceful sequence** (`shutdown(reason)`): HTTP, SIGINT/SIGTERM/SIGBREAK and opt-in
-`PI_WEB_EXIT_ON_STDIN_CLOSE=1` all share ONE idempotent promise; duplicate triggers log + join rather
-than force-exiting. `PI_WEB_SHUTDOWN_TIMEOUT_MS` (default 15000, clamped 1–120s) is a watchdog over
-the WHOLE cleanup, including worker termination. A timeout logs the current stage and exits 1.
-
-1. close listener + all connections; log elapsed time.
-2. `terminalHub.closeAll()` — kill-tree shells and close terminal clients/WSS; log live count.
-3. `agentHub.shutdown()` — abort runs and immediately persist every hub session.
-4. drain `storePending` (≤5s), then await `sessionWorker.terminate()` and log completion.
-5. remove the PID record only if its PID+bootId still match this process; never remove a newer boot's
-   record. Log `PID record removed`, then `complete in <ms>ms — bye` and exit 0.
-
-Tests: `tests/shutdown.test.mjs` retains the stdin-close, real terminal/store and JSONL durability
-coverage. `tests/server-stop.test.mjs` covers token/Origin/GET rejection, complete 202, stage logs,
-PID cleanup, CLI graceful stop, a REAL verified force kill of an isolated scratch server, and
-malformed/wrong-process/stale-PID refusal.
-
-## Upgrade routing (`serve().on("upgrade")`)
-
-1. Non-loopback without token → 401 + destroy.
-2. **Browser-origin gate for `/ws/sync` + `/ws/agent` (2026-10-21)**: browsers ALWAYS send Origin on WS
-   handshakes (WS has no CORS) — a present Origin must be in `ALLOWED_HOSTS` even from loopback
-   (rebinding presents an attacker Origin over a loopback socket); a MISSING Origin = non-browser
-   client and keeps the token-gate behavior.
-3. Path dispatch: `/ws/sync` and `/ws/agent` → shared 25MB-maxPayload WSS; `/ws/terminal` →
-   `terminalHub.handleUpgrade()` (its own size-capped WSS + Origin allowlist, missing Origin allowed
-   only for loopback); anything else destroyed.
+Tests: `tests/shutdown.test.mjs` covers stdin-close opt-in, real terminal and store cleanup, and JSONL durability. `tests/server-stop.test.mjs` covers HTTP method, token and Origin checks, the full acknowledgment, stage logs, record cleanup, graceful CLI stop, verified force-stop, and refusal of invalid process records.

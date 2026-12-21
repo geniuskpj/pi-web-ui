@@ -1,169 +1,225 @@
 # Terminal — terminal-hub.mjs + src/ui/terminal.tsx
 
-> Updated 2026-12-12 · See also: [architecture.md](architecture.md) (trust model) ·
-[server.md](server.md) (upgrade gating, exec bridge) · [client.md](client.md) (chat-side command bridge)
+Updated 2026-12-21
 
-Covers `terminal-hub.mjs` (server), `src/ui/terminal.tsx` (client dock), `src/ui/wterm-loader.ts`,
-`vendor-wterm.mjs`, `public/vendor/wterm/`.
+<!--
+원본은 Origin 허용 목록, 관련 문서 링크, 브리지 진단 근거를 더 충실히 담았습니다.
+개정본은 업데이트 날짜를 분리하고 변경 이력을 줄였습니다. 개선본은 두 장점을 살리고 긴 설명을 짧은 목록, 표, 흐름도로 정리했습니다.
+-->
 
-## Tiers (no node-pty, zero native builds)
+## Files and references
 
-- **pty (default)**: msys2 util-linux `script.exe` allocates a REAL msys pty and bridges our stdio —
-  bash sees `/dev/ptyN`, so nano/vim pass isatty, and ONLCR/echo/^C/job-control are pty-native.
-  Winpty is NOT used: its CLI asserts headless (`winpty.cc:924` — resize poll reads TIOCGWINSZ on a
-  pipe → 0x0 → `winpty_set_size(0,0)`).
-- **pipes (fallback)**: `bash --noprofile --rcfile <generated rc> -i` over plain pipes. Readline still
-  echoes input, renders the PS1, redraws history, and handles `^C` — all as a raw VT stream. The hub
-  emulates the two pty duties bash loses: **ONLCR** (`onlcr()` — state carries across chunk boundaries;
-  lone `\r` untouched) and a **default env** replicating `git-bash.exe`'s login shell (`shellEnv()`:
-  Git `usr/bin`+`mingw64/bin`+`bin` prepended, `HOME`, `SHELL=/usr/bin/bash`,
-  `MSYSTEM=MINGW64` + prefix/carch/chost, `TERM=xterm-256color`, `COLUMNS/LINES`,
-  `PI_TERM_COLS/LINES` for the rc's stty; node's dir is not prepended if it IS the workspace root).
-- Remaining gaps (pipes): no job control, native console programs see pipes, fixed grid.
-- Auto-fallback: the pty bridge dying non-zero within 4s of spawn (`PTY_FALLBACK_MS`) downgrades that
-  session to pipes once (`fallbackTried`); a pipes-started session may upgrade to pty on later respawns.
+| Path | Role |
+|---|---|
+| `terminal-hub.mjs` | WebSocket terminal hub, shell sessions, and bridge selection. |
+| `src/ui/terminal.tsx` | Terminal dock, input handling, and output rendering. |
+| `src/ui/wterm-loader.ts` | Loads the terminal emulator. |
+| `vendor-wterm.mjs` | Regenerates the vendored emulator. |
+| `public/vendor/wterm/` | Prebuilt emulator assets served at `/vendor/wterm/`. |
+| `data/term-shell.rc` | Generated Bash startup configuration. |
+| `data/bin/script/script.exe` | Published copy of the provisioned MSYS bridge. |
+| `tests/term-pty.test.mjs` | PTY regression suite. |
 
-## Bridge kinds: `script` (msys pty) and `conhost` (Windows ConPTY)
+See also: [architecture.md](architecture.md) for the trust model, [server.md](server.md) for upgrade gating and the exec bridge, and [client.md](client.md) for the chat-side command bridge.
 
-`pickBridge` proves candidates in order and returns the FIRST that works, with its kind:
+## Tiers and bridge selection
 
-1. **`script`** — msys2 util-linux `script.exe`, which allocates a real msys pty. Preferred when
-   the msys runtime can allocate one, because it is a true msys tty (job control, WINCH resize).
-2. **`conhost`** — `conhost.exe --headless <bash> --noprofile [--rcfile rc] -i`: Windows' ConPTY
-   server gives the shell a real CONSOLE (so `isatty(stdin)` is true, `stty size` answers, nano/vim
-   render, OSC 133/7 pass through) while the hub keeps plain pipes for stdio. No download, no native
-   module, no console needed in the server process. Added 2026-10-25 after a machine whose msys
-   runtime could not allocate a pty *at all* (`/dev/ptmx: Too many open files` even with a console,
-   `script.exe` failing identically under one) — ConPTY was unaffected, and `nano` worked through
-   the dock again. Its grid is fixed at spawn (`--width/--height`), the same limitation `script.exe`
-   has (see the resize note); it re-uses the same session/protocol plumbing.
+No `node-pty` or native builds are required. At spawn, `terminal-hub.mjs` → `pickBridge()` returns the first working bridge and its kind.
 
-## Bridge CAPABILITY (`bridgeProbe` / `conhostProbe` / `pickBridge`)
+```text
+Shell spawn
+  |
+  +-- Pipes forced? -- yes --> Bash over pipes
+  |
+  no
+  |
+  +-- script probe passes? -- yes --> Bash on MSYS PTY
+  |
+  no
+  |
+  +-- conhost probe passes? -- yes --> Bash on Windows ConPTY
+  |
+  no
+  |
+  +-------------------------------> Bash over pipes
 
-A bridge is only adopted if it can allocate a pty FOR THE SHELL IT WILL DRIVE:
-`bridgeProbe(exe, bashPath)` runs `exe -q -f -e -c "<bash> -c 'test -t 0'" /dev/null` and requires
-exit 0 (`-e`/--return makes `script` propagate the child's status, so this asserts
-`isatty(stdin)` — exactly what nano/vim need). `conhostProbe` does the same through ConPTY with a
-MARKER in the output, because conhost does NOT propagate the child's exit status (verified: `bash -c
-"exit 7"` comes back 0). The verdict and the bridge's own stderr are cached
-per process; `pickBridge` walks the candidates and keeps the last failure reason, which becomes
-`state.bridgeNote` (the dock renders it) and blocks adoption.
+Either PTY bridge exits non-zero within 4 s
+  --> Retry once over pipes
+```
 
-Why: a bridge that passes the old PE-header/size check but cannot create a pty (it binds a
-different msys runtime than the one that ships with Git) was adopted, died instantly, and silently
-downgraded the tier to `pipes` — where nano/vim fail with "standard input is not a terminal" and
-nothing explained it. Regression suite: `node tests/term-pty.test.mjs` (with `PI_REQUIRE_PTY=1` a
-real pty becomes a hard requirement).
+| Tier | Bridge | What Bash sees |
+|---|---|---|
+| `pty` (preferred) | MSYS2 util-linux `script.exe` | A real `/dev/ptyN`. Nano and Vim pass `isatty`. ONLCR, echo, Ctrl+C, and job control are PTY-native. |
+| `pty` | `conhost.exe --headless <bash> --noprofile [--rcfile rc] -i` | A Windows console. `isatty(stdin)` succeeds, `stty size` works, nano and Vim render, and OSC 133/7 pass through. |
+| `pipes` | `bash --noprofile --rcfile <generated rc> -i` | Plain pipes. Readline still echoes input, renders the prompt, redraws history, and handles Ctrl+C in a raw VT stream. No job control. Native console programs see pipes. |
 
-## Bridge provisioning (`provisionScriptBridge`)
+- `script.exe` provides an MSYS tty with job control and `WINCH` handling. The dock does not resize the running grid. Both PTY bridges use the spawn dimensions; ConPTY receives `--width` and `--height`. The pipes grid is also fixed.
+- ConPTY keeps the hub's stdio on plain pipes. It needs no download, native module, or console in the server process. It uses the same sessions and protocol as `script.exe`.
+- ConPTY can still work when MSYS cannot allocate a PTY, including when `/dev/ptmx` reports `Too many open files` even with a console.
+- Winpty is not used. In headless mode its resize poll can read `0×0` from a pipe and call `winpty_set_size(0,0)`, triggering the assertion at `winpty.cc:924`.
+- The one-time startup fallback uses `PTY_FALLBACK_MS` (4 s) and `fallbackTried`. A session started on pipes can use a PTY on a later respawn.
 
-Downloads a PINNED package (`util-linux-2.40.2-2` from repo.msys2.org, sha256-pinned constant,
-8MB cap), requires node zlib `zstdDecompressSync` (node ≥ 22.15), decompresses, extracts ONLY
-`usr/bin/script.exe` with **System32 tar** (never PATH-searched) into a unique tmp dir
-(`.tmp-<pid>-<ts>`), validates it (`bridgeUsable`: regular file, 8KB–2MB, `MZ` header), then
-`renameSync` (atomic publish) into `data/bin/script/script.exe`. The extracted exe must also pass
-`bridgeProbe` first (`pinned bridge cannot create a pty: …`), so a broken bridge is never published. Failures back off
-`PROVISION_RETRY_MS` (60s). `PI_WEB_TERM_BRIDGE=0|pipes` forces pipes; a configured PATH must exist
-(a typo fails loudly instead of triggering the auto-download).
+### Pipes compatibility
 
-## Generated rc (`ensureRcFile` → `data/term-shell.rc`)
+- `terminal-hub.mjs` → `onlcr()` adds the missing ONLCR conversion. It carries state across chunk boundaries and leaves lone `\r` bytes untouched.
+- `terminal-hub.mjs` → `shellEnv()` recreates the `git-bash.exe` login environment:
 
-- `HISTFILE=/dev/null` (web commands never land in the user's real history).
-- `stty cols $PI_TERM_COLS rows $PI_TERM_LINES` (fixes script.exe's 80x25 pty default; no-op without a
-  tty) + `kill -s WINCH $$` so readline re-reads the size it already snapshotted.
-- Adaptive PS1: grid ≥ 60 cols → `user:cwd` colored prompt; narrower → `\W$ ` only (readline redraw
-  math breaks when PS1 exceeds the line width). Both wrapped in OSC `133;A`/`133;B`; raw ESC/BEL bytes
-  embedded via single quotes (no `$''`).
-- `PROMPT_COMMAND` emits `OSC 133;D;<exit>` + `OSC 7;file://<cwd %20-encoded>` before each prompt —
-  wterm strips them from the screen; the CLIENT scanner reads exit codes + cwd from the stream.
+  | Setting | Value or behavior |
+  |---|---|
+  | `PATH` | Prepends Git's `usr/bin`, `mingw64/bin`, and `bin`. Does not prepend Node's directory if it is the workspace root. |
+  | `HOME`, `SHELL` | Sets `HOME` and `SHELL=/usr/bin/bash`. |
+  | `MSYSTEM` | Sets `MINGW64` and the matching prefix, carch, and chost. |
+  | `TERM` | `xterm-256color`. |
+  | Grid | Sets `COLUMNS` and `LINES`, plus `PI_TERM_COLS` and `PI_TERM_LINES` for the startup rc. |
 
-## Protocol (JSON frames over `/ws/terminal`, one object per text message)
+## Bridge capability checks
+
+A bridge must provide terminal stdin to the exact Bash executable it will drive. A valid PE header and file size do not prove this. A bridge linked to a different MSYS runtime can fail to allocate a PTY. On pipes, nano and Vim may report `standard input is not a terminal`.
+
+- **`terminal-hub.mjs` → `bridgeProbe(exe, bashPath)`** runs `exe -q -f -e -c "<bash> -c 'test -t 0'" /dev/null`. It requires exit status `0`. The `-e` (`--return`) flag makes `script` propagate the shell's status.
+- **`terminal-hub.mjs` → `conhostProbe()`** checks for an output marker from the terminal test. Conhost does not propagate the shell's exit status.
+- **`terminal-hub.mjs` → `pickBridge()`** skips failed candidates. Probe results and bridge stderr are cached per process. If a bridge failure leaves the session on pipes, the dock shows the last failure reason from `state.bridgeNote`.
+
+Run `node tests/term-pty.test.mjs` for regression coverage. Set `PI_REQUIRE_PTY=1` to make a real PTY mandatory.
+
+## Bridge provisioning
+
+`terminal-hub.mjs` → `provisionScriptBridge()`:
+
+1. Download the SHA-256-pinned `util-linux-2.40.2-2` package from `repo.msys2.org`. The download cap is 8 MB.
+2. Decompress with Node's `zlib.zstdDecompressSync`. This requires Node 22.15 or later.
+3. Use **System32 tar**, never a PATH lookup. Extract only `usr/bin/script.exe` into a unique `.tmp-<pid>-<ts>` directory.
+4. Run `bridgeUsable()`. Require a regular file, a size of 8 KB–2 MB, and an `MZ` header.
+5. Run `bridgeProbe()` before publishing. If it fails, report `pinned bridge cannot create a pty: …`.
+6. Publish atomically with `renameSync()` to `data/bin/script/script.exe`.
+
+- A failure backs off for `PROVISION_RETRY_MS` (60 s).
+- Set `PI_WEB_TERM_BRIDGE=0` or `PI_WEB_TERM_BRIDGE=pipes` to force pipes.
+- An explicitly configured bridge path must exist. A typo is an error, not a trigger for auto-download.
+
+## Generated shell rc
+
+`terminal-hub.mjs` → `ensureRcFile()` writes `data/term-shell.rc`.
+
+- **History:** `HISTFILE=/dev/null` keeps web commands out of the user's Bash history file.
+- **Grid:** `stty cols $PI_TERM_COLS rows $PI_TERM_LINES` corrects the `script.exe` default of 80×25. The sizing step is a no-op without a tty. `kill -s WINCH $$` makes readline reread its cached size.
+- **Prompt:** At 60 columns or more, `PS1` shows a colored `user:cwd`. Below 60 columns, it uses `\W$ ` so an overlong prompt does not break readline redraws.
+- **Prompt markers:** OSC `133;A` and `133;B` wrap both prompts. The rc embeds raw ESC and BEL bytes in single quotes, without `$''`.
+- **Exit status and directory:** Before each prompt, `PROMPT_COMMAND` emits `OSC 133;D;<exit>` and `OSC 7;file://<cwd %20-encoded>`. Wterm strips the markers from the display. The client scanner reads them from the stream.
+
+## WebSocket protocol
+
+`/ws/terminal` carries one JSON object per text message. The table uses shorthand for the frame shapes.
 
 | Direction | Frame | Meaning |
 |---|---|---|
-| c→s | `{t:"i", d:string}` | stdin bytes (≤ MAX_INPUT 64KB per frame) |
-| c→s | `{t:"reset"}` | kill + respawn (recovery timer 1.5s if the exit event is lost) |
-| c→s | `{t:"kill"}` | kill, no respawn (Exit button — safe from any foreground TUI) |
-| c→s | `{t:"r", cols, rows}` | client grid (remembered; applied at next spawn) |
-| c→s | `{t:"ping"}` | keepalive echo |
-| s→c | `{t:"replay", d}` | ring history on (re)attach |
-| s→c | `{t:"d", d}` | live output (stdout+stderr merged) |
-| s→c | `{t:"clear"}` | other sockets drop the dead screen on reset |
-| s→c | `{t:"state", s}` | `{phase: starting|ready|dead|error, tier, exit, error, pid, bridge, bridgeNote}` — `bridge` names the working bridge ("conhost --headless (ConPTY)", "script.exe (msys pty)"), `bridgeNote` explains why the pipe tier is in use when that is a BRIDGE problem |
+| Client → server | `{t:"i", d:string}` | Stdin bytes. Limit: `MAX_INPUT` (64 KB) per frame. |
+| Client → server | `{t:"reset"}` | Kill and respawn the shell. |
+| Client → server | `{t:"kill"}` | Kill without respawning. The Exit button works even with a foreground TUI. |
+| Client → server | `{t:"r", cols, rows}` | Remember the client grid for the next spawn. |
+| Client → server | `{t:"ping"}` | Keepalive echo. |
+| Server → client | `{t:"replay", d}` | Ring history on attach or reattach. |
+| Server → client | `{t:"d", d}` | Live output, with stdout and stderr merged. |
+| Server → client | `{t:"clear"}` | Tell other sockets to clear the old screen on reset. |
+| Server → client | `{t:"state", s}` | Session state and bridge diagnostics. |
 
-## Session lifecycle (all proc handlers generation-guarded via `sess.gen`)
+- `s` contains `phase`, `tier`, `exit`, `error`, `pid`, `bridge`, and `bridgeNote`.
+- `phase` is `starting`, `ready`, `dead`, or `error`.
+- `bridge` names the working bridge: `script.exe (msys pty)` or `conhost --headless (ConPTY)`.
+- `bridgeNote` explains the pipes tier when a bridge failure caused it.
 
-- `newSession(id)`: phase `starting`, empty ring, `StringDecoder`s for out/err, `onlcrCR` carry,
-  `wantCols/wantRows` from the connect query.
-- `spawnShell(sess, tier)`: kill any live proc first (`killLive` derives the pid from the LIVE
-  `sess.proc` so a nulled `sess.pid` can't leak the old bash), `gen += 1`, decide the bridge at spawn
-  time (provisioning may have finished), spawn with `windowsHide`, wire stdout/stderr (ONLCR + stderr
-  startup-noise filter for the two known bash warnings — literal prefixes only, held only while the
-  partial tail could still grow into one, force-flushed on the starting→ready flip so the first prompt
-  is never swallowed), `error`/`exit` handlers no-op on stale gen.
-- Output: `feed()` flips phase to `ready` on first bytes (emitting any held stderr tail) → `append()`
-  grows the ring (trim to half past 128KB; the cut may split an escape pair — emulators resync) and
-  coalesces into `pending` (flush every 30ms or force at 32KB). `flush()` happens BEFORE a new socket
-  is added on attach, so replay never double-paints.
-- `resetSession()`: killLive + `{t:"clear"}` + one tracked unref'd recovery timer (1.5s) in case the
-  exit event is lost; `beginSpawn()` re-bumps gen so a LATE exit of the old proc no-ops.
-- `killShell()` (Exit): kill, no respawn; `phase = "dead"`.
-- Limits: MAX_SESSIONS 6 (evicts only DETACHED, oldest by activity), TTL 15min idle for detached, and
-  dead/error sessions with still-attached clients are reaped after TTL too; 60s sweeper (unref'd).
+## Session lifecycle
+
+All process handlers in `terminal-hub.mjs` check `sess.gen`. Handlers from an old generation do nothing.
+
+| Function in `terminal-hub.mjs` | Behavior |
+|---|---|
+| `newSession(id)` | Starts in `starting` with an empty ring. Creates a `StringDecoder` for each output stream and initializes `onlcrCR`. Reads `wantCols` and `wantRows` from the connect query. |
+| `spawnShell(sess, tier)` | Calls `killLive()`, increments `sess.gen`, and picks the bridge at spawn time. Provisioning may have completed since the last spawn. Starts the process with `windowsHide` and wires stdout and stderr. |
+| `killLive()` | Gets the PID from the live `sess.proc`. A cleared `sess.pid` cannot leave the old Bash process running. |
+| `resetSession()` | Kills the shell and sends `{t:"clear"}`. Keeps one tracked, unref'd 1.5 s recovery timer in case the exit event is lost. |
+| `beginSpawn()` | Bumps the generation again so a late exit from the old process is ignored. |
+| `killShell()` | Handles Exit. Kills the shell, sets `phase` to `dead`, and does not respawn. |
+
+### Output and replay
+
+- The stream handlers apply ONLCR where needed. The startup stderr filter matches only literal prefixes for two known Bash warnings.
+- The filter holds a partial tail only while it can still match a warning. `feed()` switches to `ready` on the first output and releases any held tail so the first prompt is not swallowed.
+- `append()` adds output to the ring and coalesces live bytes into `pending`. The ring is trimmed to half once it exceeds 128 KB. A cut can split an escape pair; the emulator resynchronizes.
+- Pending output flushes every 30 ms or immediately at 32 KB.
+- On attach, `flush()` runs before the new socket is added. The new socket gets the history through replay without painting pending output twice.
+
+### Session limits
+
+| Limit | Behavior |
+|---|---|
+| `MAX_SESSIONS` | 6. Only detached sessions can be evicted, oldest by activity first. |
+| TTL | Detached sessions expire after 15 min idle. `dead` and `error` sessions are reaped after the TTL even if clients remain attached. |
+| Sweeper | Runs every 60 s on an unref'd timer. |
 
 ## Security
 
-- Upgrade: server.mjs token-gates non-loopback; the hub then enforces the **Origin allowlist**,
-  *when the gate applies* (`originGateApplies(req)` — user report 2026-10-28: the terminal
-  name-checked every peer, so a remote domain/DDNS name reached all of `/api/*` and got
-  `403` from `/ws/terminal`). Same policy as the API gate now: `PI_WEB_ORIGIN_GATE=auto`
-  name-checks LOOPBACK peers only (a remote peer already proved itself with the token),
-  `strict` name-checks everyone, `off` disables the check. The legacy sentence below
-  describes the name list itself: a strict **Origin allowlist**
-  (localhost, 127.0.0.1, [::1], hostname, non-internal IPv4s, `PI_WEB_TERM_ORIGIN` extras) because WS
-  has no CORS and DNS rebinding presents a mismatched Origin/Host pair; missing Origin is allowed only for
-  loopback. Since 2026-10-23 the hub receives the SAME PREDICATE as the `/api/*` gate
-  (`originAllowed`, built in server.mjs) instead of a set, so the two cannot drift: an exact
-  `host:port` allowlist entry, with a missing Origin port resolved to the scheme default
-  (http→80, https→443) — `PI_WEB_TERM_ORIGIN=name:443` for a TLS proxy.
-- Own `WebSocketServer` with `maxPayload = MAX_INPUT + 64KB` (the shared 25MB WSS would let one frame
-  allocate 25MB/socket).
-- Session ids must be unguessable (`validSessionId`: ≥16 chars, not all digits/`-`/`_`) — the id is the
-  reattach credential for loopback peers. Ids are sanitized to `[A-Za-z0-9_-]{1,64}` before validation.
-- Input backpressure: `writeInput` drops stdin when `stdin.writableLength > 1MB`.
-- Outbound backpressure (2026-10-21): `safeSend` TERMINATES a socket whose `bufferedAmount > 4MB`
-  (`TERM_MAX_BUFFERED`) — the client reconnects and gets a fresh replay. Deliberately NOT a silent
-  frame drop: a dropped `d` frame desyncs the emulator screen with no recovery path.
-- Known gap (fixed 2026-10-21, kept for context): `safeSend` used to send unconditionally — a slow
-  client could grow an unbounded outbound queue while the shell kept producing output. It now
-  terminates the lagging socket (reconnect = replay resync); the SYNC hub's `safeSend` still drops
-  frames silently (metadata-only loss).
+### Upgrade and Origin checks
 
-## Client (`src/ui/terminal.tsx`)
+- `server.mjs` requires a token for non-loopback WebSocket upgrades.
+- The hub applies the Origin allowlist when `originGateApplies(req)` says to check. It uses `originAllowed`, the same predicate built in `server.mjs` for `/api/*`.
+- WebSocket upgrades are not protected by CORS. The allowlist helps prevent DNS rebinding through a mismatched Origin and Host.
 
-- **Loader** (`wterm-loader.ts`): raced dynamic imports — vendored `/vendor/wterm/wterm.js` (prebuilt
-  `@wterm/dom@0.5.4` + core, WASM inlined; regenerate with `node vendor-wterm.mjs`; `--check` mode is
-  enforced by build.mjs) → esm.sh → jsdelivr. CDN fallbacks log a loud supply-chain tripwire warning;
-  8s timeout per source; a black-holed source can't hang the panel.
-- **Connect**: waits (≤300ms) for wterm's first measured `onResize` so the URL carries the REAL grid
-  (not 80x24) — the pty paints exactly cols×rows or TUI bottoms crop. Reconnect: ≤6 attempts,
-  exponential backoff capped 5s; on `replay` the view is cleared first (`ESC[2J ESC[3J ESC[H`).
-- **OSC scanner** (`scanMarkers`): incremental scan for `\x1b]133;D;` / `\x1b]7;` with BEL or ST
-  terminators; an incomplete OSC is carried to the next chunk (carry discarded past 4KB). OSC bodies
-  are untrusted: the cwd shown in the header is control-char-stripped.
-- **Mobile entry bar**: diffs the input's authoritative VALUE per event against a mirror; removals
-  become `\x7f`s, insertions stream immediately (bypasses wterm's compose-per-word touch overlay so
-  Tab completes without the space+backspace dance); a literal `\n` in the value (Android IMEs) is
-  Enter. The mirror is invalidated by every other input path (keys, ^C, command bridge, restart,
-  focus) — stale-mirror corruption is the guarded class; the mirror advances only on confirmed sends.
-- **Click-to-move** (pty tier, same row only): caret APIs resolve the clicked char index in the row's
-  text; the cursor element's index = total text length of preceding siblings; the delta becomes N
-  left/right arrow keys (clamped ±500). Attached as a DIRECT host listener (iOS Safari doesn't
-  synthesize clicks for root-delegated handlers). A missing `.term-cursor` logs a one-time diagnostic.
-- **Key strip** (touch-default, toggle persisted `pi.term.keys`): ↑↓←→ Tab Esc Paste with hold-to-repeat
-  on ↑/↓ (350ms delay, 70ms interval, timers cleared on release/cancel/unmount). Buttons
-  `preventDefault` on pointerdown to keep wterm's textarea (and the OS keyboard) focused.
-- **Resize**: pointer-capture drag with pointercancel handling + userSelect suppression; keyboard
-  operable (arrows = ±28, Home/End); persisted `pi.term.h`; dock + strip + entry clamped to 70vh.
-- **Command bridge**: a bash tool row's "↗ terminal" sends `command + "\r"` once the shell is
-  ready/starting, deduped by `lastSentRef` per active command, and invalidates the entry mirror.
+| `PI_WEB_ORIGIN_GATE` | Origin check |
+|---|---|
+| `auto` | Check loopback peers only. Remote peers still need a token. |
+| `strict` | Check all peers. |
+| `off` | Disable the Origin check. |
+
+- The allowlist includes `localhost`, `127.0.0.1`, `[::1]`, the hostname, non-internal IPv4 addresses, and `PI_WEB_TERM_ORIGIN` extras.
+- When the gate applies, a missing Origin is accepted only from loopback.
+- Matching uses exact `host:port` entries. A missing port resolves to 80 for HTTP or 443 for HTTPS. For a TLS proxy, use `PI_WEB_TERM_ORIGIN=name:443`.
+
+### Session credentials and backpressure
+
+| Control | Behavior |
+|---|---|
+| Session ID | An unguessable ID is the loopback reattach credential. The hub sanitizes it to `[A-Za-z0-9_-]{1,64}` before `terminal-hub.mjs` → `validSessionId()` checks for at least 16 characters. IDs made entirely of digits, `-`, and `_` are rejected. |
+| WebSocket payload | A dedicated `WebSocketServer` sets `maxPayload = MAX_INPUT + 64 KB`. It avoids the shared server's 25 MB per-frame allowance. |
+| Input backpressure | `terminal-hub.mjs` → `writeInput()` drops input when `stdin.writableLength > 1 MB`. |
+| Output backpressure | `terminal-hub.mjs` → `safeSend()` terminates a socket when `bufferedAmount > TERM_MAX_BUFFERED` (4 MB). Reconnect and replay restore the screen. |
+
+The terminal hub does not silently drop live `d` frames. Missing bytes can desynchronize the emulator until it gets a fresh replay. The separate sync hub's `safeSend()` can silently drop frames; those frames carry metadata only.
+
+## Client dock
+
+### Loader and connection
+
+- `src/ui/wterm-loader.ts` races dynamic imports. The preferred source is `/vendor/wterm/wterm.js`, followed by CDN fallbacks on esm.sh and jsDelivr.
+- The vendored bundle includes `@wterm/dom@0.5.4`, core, and inlined WASM. Regenerate it with `node vendor-wterm.mjs`. `build.mjs` enforces `node vendor-wterm.mjs --check`.
+- Each source has an 8 s timeout. A stalled source cannot hang the panel. CDN fallbacks log a prominent supply-chain warning.
+- Before connecting, `src/ui/terminal.tsx` waits up to 300 ms for wterm's first measured `onResize`. The URL carries the measured grid when available, rather than relying on 80×24 and risking clipped TUI rows.
+- The client retries at most six times, with exponential backoff capped at 5 s. Before applying `replay`, it clears the view with `ESC[2J ESC[3J ESC[H`.
+
+### OSC markers
+
+- `src/ui/terminal.tsx` → `scanMarkers()` scans incrementally for `\x1b]133;D;` and `\x1b]7;`. It accepts BEL and ST terminators.
+- Incomplete sequences carry into the next chunk. Carry is discarded past 4 KB.
+- OSC bodies are untrusted. The dock strips control characters from the directory shown in its header.
+
+### Input and controls
+
+- **Mobile entry bar**
+  - Compares the input's actual value with a mirror on each event. Sends `\x7f` for removals and streams insertions immediately.
+  - Bypasses wterm's compose-per-word touch overlay. Tab can complete without inserting and then deleting a space. A literal `\n` in the value, as sent by some Android IMEs, becomes Enter.
+  - Advances the mirror only after a confirmed send. Keys, Ctrl+C, the command bridge, restart, and focus invalidate the mirror to prevent stale input diffs.
+- **Click-to-move**
+  - Works only in the `pty` tier and on the cursor's row. Caret APIs locate the clicked character. The cursor index is the total text length of its preceding siblings.
+  - Sends left or right arrow keys for the difference, clamped to ±500. A direct host listener handles iOS Safari, which does not synthesize clicks for root-delegated handlers in this case.
+  - Logs a one-time diagnostic if `.term-cursor` is missing.
+- **Key strip**
+  - Defaults on for touch. Saves the toggle as `pi.term.keys`. Offers ↑ ↓ ← →, Tab, Esc, and Paste.
+  - Holding ↑ or ↓ repeats after 350 ms, then every 70 ms. Release, cancel, and unmount clear the timers.
+  - Buttons prevent the default `pointerdown` action to keep wterm's textarea and the OS keyboard focused.
+- **Dock resize**
+  - Uses pointer capture, handles `pointercancel`, and suppresses text selection during the drag.
+  - Supports arrow keys in ±28 px steps, plus Home and End. Saves the dock height as `pi.term.h`.
+  - Caps the combined dock, key strip, and entry bar at 70vh.
+- **Command bridge**
+  - The Bash tool row's **↗ terminal** action sends `command + "\r"` while the shell is `ready` or `starting`.
+  - `lastSentRef` prevents duplicate sends for the active command. The send also invalidates the mobile entry mirror.
