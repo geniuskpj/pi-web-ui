@@ -68,6 +68,27 @@ export function SettingsDialog({
 	const imagePolicy = resolvedImagePolicy(net);
 	const streamPolicies = { thinking: resolvedStreamPolicy("thinking", net), text: resolvedStreamPolicy("text", net), tool: resolvedStreamPolicy("tool", net) };
 	const [keys, setKeys] = useState<string[]>([]);
+	// extension hot-reload (user request 2026-12-21): re-import .pi/extensions without a server
+	// restart — POST /api/extensions/reload re-stages + cache-busts the ESM imports server-side
+	const [extReloading, setExtReloading] = useState(false);
+	const [extReloadNote, setExtReloadNote] = useState(
+		"Re-reads .pi/extensions/*.ts,js without a server restart. Reloaded tools apply to NEW agent sessions.",
+	);
+	const reloadExtensions = async () => {
+		setExtReloading(true);
+		setExtReloadNote("re-staging and re-importing…");
+		try {
+			const { getToken } = await import("../server-auth.js");
+			const r = await fetch("/api/extensions/reload", { method: "POST", headers: { "x-pi-web-token": getToken() } });
+			const j = await r.json().catch(() => ({} as any));
+			if (!r.ok || j.error) setExtReloadNote(`⚠ reload failed: ${j.error || r.status}`);
+			else setExtReloadNote(`✓ ${j.count} extension tool(s) loaded${j.errors?.length ? ` — ${j.errors.length} error(s): ${j.errors.join(" · ")}` : " — no errors"}. Applies to new agent sessions.`);
+		} catch (e: any) {
+			setExtReloadNote(`⚠ ${String(e?.message || e)}`);
+		} finally {
+			setExtReloading(false);
+		}
+	};
 	// Enter-key behavior (mobile multi-line, sonnet-5 design): tri-state pref read
 	// from the same localStorage key the Editor consumes (pi.enterSends)
 	const [enterPref, setEnterPref] = useState<string>(() => enterSendsPref());
@@ -472,6 +493,20 @@ export function SettingsDialog({
 							onBlur={() => setProxy(proxyEnabled)}
 						/>
 						<div class="pw-hint">Providers without CORS headers (nvidia, custom endpoints) need this.</div>
+					</section>
+
+					<section class="pw-set-section">
+						<h3>Extensions</h3>
+						<button
+							type="button"
+							class="pw-mini-btn"
+							disabled={extReloading}
+							title="Re-stage and re-import .pi/extensions/*.ts,js without restarting the server"
+							onClick={() => void reloadExtensions()}
+						>
+							{extReloading ? "Reloading…" : "↻ Reload extensions"}
+						</button>
+						<div class="pw-hint">{extReloadNote}</div>
 					</section>
 
 					<section class="pw-set-section">

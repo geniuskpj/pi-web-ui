@@ -1478,8 +1478,12 @@ function stageRuntimeModules() {
 // node_modules shim for @earendil-works/pi-coding-agent), then dynamic-import.
 const extensionTools = [];
 const extensionErrors = [];
+let extReloadNonce = 0; // cache-busts ESM imports so a hot reload picks up edited extension files
+let extReloadBusy = false; // one reload at a time
 const execAudit = []; // last 50 tool invocations (timestamp/tool/params) — see /api/debug/state
 async function loadPiExtensions() {
+	extReloadNonce++;
+	extensionErrors.length = 0; // fresh error list per load (reload endpoint reports it verbatim)
 	try { fs.rmSync(EXT_STAGE, { recursive: true, force: true }); } catch {}
 	fs.mkdirSync(path.join(EXT_STAGE, "node_modules", "@earendil-works", "pi-coding-agent"), { recursive: true });
 	fs.mkdirSync(path.join(EXT_STAGE, "extensions"), { recursive: true });
@@ -1498,7 +1502,9 @@ async function loadPiExtensions() {
 	for (const f of staged) {
 		const toolsBefore = extensionTools.length;
 		try {
-			const mod = await import(pathToFileURL(path.join(EXT_STAGE, "extensions", f)).href);
+			// ?r= nonce: Node's ESM cache keys on the full URL — without it a re-import of the same
+		// path returns the FIRST instance and a reload would silently serve stale extension code
+		const mod = await import(pathToFileURL(path.join(EXT_STAGE, "extensions", f)).href + "?r=" + extReloadNonce);
 			if (typeof mod.default !== "function") throw new Error("no default export function");
 			const pi = new Proxy({ registerTool: (t) => extensionTools.push({ ...t, _from: f }), cwd: WORKSPACE_DIR, agentDir: AGENT_DIR }, {
 				get: (o, k) => {
@@ -1699,6 +1705,23 @@ app.get("/api/exec/tools", (c) => {
 		description: typeof rest.description === "function" ? rest.description() : rest.description,
 	}));
 	return c.json({ workspace: WORKSPACE_DIR, tools: all, errors: extensionErrors, trust: "extension tools run with full machine trust (same as the pi TUI loading them) — the API token is the trust boundary; narrow with PI_WEB_TOOLS" }, 200, { "Cache-Control": "no-cache" });
+});
+
+// hot extension reload (user request 2026-12-21): re-stage + re-import .pi/extensions WITHOUT a
+// server restart. The ESM import cache is busted via a ?r= nonce. Reloaded tools apply to NEW
+// agent sessions — a running session keeps the toolset it was built with.
+app.post("/api/extensions/reload", async (c) => {
+	if (!tokenMatches(c.env?.incoming)) return c.json({ error: "unauthorized — x-pi-web-token required" }, 401);
+	if (extReloadBusy) return c.json({ error: "reload already in progress" }, 409);
+	extReloadBusy = true;
+	try {
+		await loadPiExtensions();
+		return c.json({ ok: true, count: extensionTools.length, tools: extensionTools.map((t) => `${t.name} (${t._from})`), errors: extensionErrors.slice() }, 200, { "Cache-Control": "no-cache" });
+	} catch (err) {
+		return c.json({ error: String(err?.message || err) }, 500);
+	} finally {
+		extReloadBusy = false;
+	}
 });
 app.post("/api/exec/tool", async (c) => {
 	// ALWAYS token-required — even loopback. A drive-by web page can send simple
