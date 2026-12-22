@@ -6,7 +6,7 @@
 // paths are workspace-relative ("/"-separated).
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import hljs from "highlight.js";
-import { escapeHtml } from "./markdown.js";
+import { escapeHtml, renderMarkdown } from "./markdown.js"; // .md previews render (sanitized), not raw text
 // per-line rendering (user report 2026-10-28): a real box per source line so a search hit
 // is a `[data-line]` scroll/highlight TARGET — for code AND prose (prose has no <pre>, the
 // old band could not exist there at all). hljs spans crossing newlines are re-opened per
@@ -445,6 +445,7 @@ export function FilePickerDialog({
 	// text preview → syntax-highlighted code view (or prose flow, no gutter)
 	const previewText = preview && preview.kind === "text" ? (preview.content || "").slice(0, PREVIEW_TRUNCATE) : "";
 	const previewIsCode = !!preview && preview.kind === "text" && !isProse(sel?.name || "");
+	const isMarkdownFile = !!sel && /\.(?:md|markdown)$/i.test(sel.name);
 	const codeExt = sel ? (sel.name.match(/\.([a-z0-9]+)$/i)?.[1] || "").toLowerCase() : "";
 	const codeLang = CODE_LANG[codeExt];
 	previewIsCodeRef.current = previewIsCode;
@@ -469,6 +470,17 @@ export function FilePickerDialog({
 		if (!sres || !selPath) return [] as SearchHit[];
 		return sres.files.find((f) => f.path === selPath)?.matches || [];
 	}, [sres, selPath]);
+	// MARKDOWN RENDERING (user request 2026-12-22): .md previews render through the SAME sanitized
+	// pipeline as chat messages (marked + hljs + DOMPurify) instead of raw per-line text. Two
+	// deliberate fallbacks to the raw prose view: (1) a search-hit list is open — the hit stepper
+	// scrolls per-line (data-line) and rendered markdown has no line mapping; (2) huge files —
+	// marked+DOMPurify on the 512KB preview cap would jank the dialog open.
+	const MARKDOWN_RENDER_MAX = 256 * 1024;
+	const mdHtml = useMemo(() => {
+		if (!preview || preview.kind !== "text" || !isMarkdownFile) return null;
+		if (fileMatches.length > 0 || (preview.size || 0) > MARKDOWN_RENDER_MAX) return null;
+		try { return renderMarkdown(previewText); } catch { return null; }
+	}, [preview, isMarkdownFile, fileMatches.length, previewText]);
 	const hitIndex = targetLine == null ? -1 : fileMatches.findIndex((m) => m.line === targetLine);
 	const stepHit = (delta: number) => {
 		if (!fileMatches.length) return;
@@ -696,6 +708,10 @@ export function FilePickerDialog({
 									<div class="pw-preview-imgwrap">
 										<img class="pw-preview-img" src={`data:${preview.mimeType};base64,${preview.base64}`} alt={sel.name} />
 									</div>
+								) : mdHtml ? (
+									// rendered markdown — no gutter, no per-line elements (the search stepper
+									// deliberately falls back to the raw prose view above when hits exist)
+									<div class="pw-md pw-preview-md" dangerouslySetInnerHTML={{ __html: mdHtml }} />
 								) : isProse(sel.name) ? (
 									// prose (md/txt/log): humanist flow, no gutter — but still ONE ELEMENT PER LINE,
 									// so a content-search hit is scrollable and highlightable here too (it was not:

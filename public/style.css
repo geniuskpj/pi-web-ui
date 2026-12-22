@@ -1285,6 +1285,38 @@ html.dark { --stat-warn: #fbbf24; --stat-danger: #f87171; --stat-ok: #4ade80; --
 	white-space: pre;
 	color: var(--foreground, #111);
 }
+/* rendered markdown preview (user request 2026-12-22): reuses .pw-md typography from the chat
+   bubbles; this wrapper owns the SCROLL (the prose/code views scroll the same way) */
+.pw-preview-md {
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+	margin: 0;
+	padding: 12px 16px;
+	border: 1px solid var(--border, #e5e5e5);
+	border-radius: 10px;
+	background: var(--background, #fff);
+}
+.pw-preview-md pre { overflow-x: auto; }
+.pw-preview-md img { max-width: 100%; }
+
+/* SCROLLBAR HARDENING (Windows, fresh-clone report 2026-12-22): the vendored app.css sets
+   `* { scrollbar-width: thin; scrollbar-color: var(--color-border) #0000 }` globally — a thin
+   transparent-tracked scrollbar whose thumb is a light border gray, effectively invisible on the
+   viewer's white/dark panes (and Chromium ≥121 ignores the webkit thumb rules entirely). Restore
+   a VISIBLE thumb for the viewer panes; class specificity beats the `*` rule regardless of order. */
+.pw-preview-codewrap,
+.pw-preview-prose,
+.pw-preview-md {
+	scrollbar-width: auto;
+	scrollbar-color: var(--scrollbar-thumb, #a8a8a8) transparent;
+}
+html.dark .pw-preview-codewrap,
+html.dark .pw-preview-prose,
+html.dark .pw-preview-md {
+	scrollbar-color: #5a5a5a transparent;
+}
+
 .pw-preview-prose {
 	flex: 1;
 	min-height: 0;
