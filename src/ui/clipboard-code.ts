@@ -59,6 +59,52 @@ const LANG: ReadonlyArray<readonly [string, RegExp]> = [
 	["py", /^(?:async\s+)?def\s+\w+\(.*:\s*$|^from\s+\w+\s+import\s/],
 ];
 
+// ── OPTIONAL syntax-highlighter detection (user: "make paste language detection optional") ──
+// highlight.js `highlightAuto` on SHORT snippets is a coin flip (calibration: ts→css, md→less,
+// ties everywhere) — so it is (1) OPT-IN: the caller injects the instance, the module never
+// imports it and stays dependency-free/node-testable; (2) dominance-gated: the detected language
+// wins only when the top score clearly beats the runner-up; (3) size-capped (≤20k chars, the
+// repo's existing HLJS guard convention); (4) tag order is DOMINANT HLJS → keyword table →
+// untagged — the keyword table is the FALLBACK, not the primary (astra review).
+type HljsLike = {
+	highlightAuto: (code: string, subset?: string[]) => {
+		language?: string;
+		relevance: number;
+		secondBest?: { language?: string; relevance: number };
+	};
+};
+export type ParseOptions = { hljs?: HljsLike | null };
+
+/** highlightAuto is skipped above this size (it scans every registered language × the input). */
+const HLJS_PROBE_MAX = 20_000;
+/** The browser bundle registers lib/common only — restricting the subset mirrors it and keeps
+ *  node-side calibration honest (the full 193-language package picks junk winners like arcade).
+ *  32 entries: lib/common MINUS plaintext/python-repl/php-template/wasm (cover-all or repl tags
+ *  that would win on recognized pastes and label them uselessly). */
+const HLJS_LANG_SUBSET = [
+	"bash", "c", "cpp", "csharp", "css", "diff", "go", "graphql", "ini", "java", "javascript",
+	"json", "kotlin", "less", "lua", "makefile", "markdown", "objectivec", "perl", "php",
+	"python", "r", "ruby", "rust", "scss", "shell", "sql", "swift", "typescript", "vbnet", "xml", "yaml",
+];
+/** hljs ids → this repo's fence tags/chip extensions. */
+const HLJS_ALIAS: Record<string, string> = { javascript: "js", typescript: "ts", python: "py", shell: "sh", csharp: "cs" };
+/** A confident detection must clear this relevance AND dominate the runner-up by this ratio. */
+const HLJS_MIN_RELEVANCE = 4;
+const HLJS_DOMINANCE = 1.4;
+/** Markdown is DOCS, not code: top (or a near-tied runner-up) of markdown ⇒ abstain entirely. */
+function hljsSaysMarkdown(r: { language?: string; relevance: number; secondBest?: { language?: string; relevance: number } }): boolean {
+	if (r.relevance < HLJS_MIN_RELEVANCE) return false;
+	if (r.language === "markdown") return true;
+	const second = r.secondBest;
+	return second?.language === "markdown" && r.relevance <= second.relevance * 1.25; // near-tie
+}
+/** A confident, dominance-gated hljs language, or "" (never guesses on ties). Pure on the result. */
+function hljsConfidentLanguage(r: { language?: string; relevance: number; secondBest?: { language?: string; relevance: number } }): string {
+	if (!r.language || r.relevance < HLJS_MIN_RELEVANCE) return "";
+	if (r.secondBest && r.relevance < r.secondBest.relevance * HLJS_DOMINANCE) return "";
+	return HLJS_ALIAS[r.language] || r.language;
+}
+
 function shebangLang(line0: string): string {
 	if (!/\bpython(?:3(?:\.\d+)?)?\b/.test(line0)) {
 		if (/\b(?:ba|da|z|k)?sh\b/.test(line0)) return "sh";
@@ -74,7 +120,7 @@ function shebangLang(line0: string): string {
  * normalized body, `lang` a fence tag ("" = untagged fence), `cleanup` whether content differs
  * from the raw paste (⇒ the composer must OFFER, not auto-insert).
  */
-export function parseClipboardCode(raw: string): ParsedCode | undefined {
+export function parseClipboardCode(raw: string, opts: ParseOptions = {}): ParsedCode | undefined {
 	const text = String(raw ?? "");
 	// BUDGET FIRST (astra B4-1): bound the work before any split/scan. The line count must be a
 	// LOGICAL-line scan (CRLF and lone CR both break lines) — counting \n alone let lone-CR
@@ -147,10 +193,22 @@ export function parseClipboardCode(raw: string): ParsedCode | undefined {
 	if (!shell && !shebang && !(opens && (shapes || opens >= 2)) &&
 			!(shapes >= 2 && (indented || shapes * 2 > nonblank))) return undefined;
 
+	// language: shebang (explicit) > shell style > OPTIONAL hljs (confident + dominant) > keywords.
+	// ONE highlightAuto pass serves both the tag AND the markdown guard below.
 	const best = Math.max(...scores);
+	const keywordLang = best > 0 && scores.filter((n) => n === best).length === 1 ? LANG[scores.indexOf(best)][0] : "";
+	let hljsAuto: ReturnType<HljsLike["highlightAuto"]> | null = null;
+	if (opts.hljs && text.length <= HLJS_PROBE_MAX) {
+		try { hljsAuto = opts.hljs.highlightAuto(text, HLJS_LANG_SUBSET); } catch { hljsAuto = null; }
+	}
+	// the OPTIONAL hljs instance doubles as a markdown recognizer: a top (or near-tied) markdown
+	// detection means the paste is DOCS, not code — abstain entirely (native paste). An explicit
+	// shebang or a shell transcript outranks it (markdown detection there is a misread).
+	if (hljsAuto && !shebang && !shell && hljsSaysMarkdown(hljsAuto)) return undefined;
+	const hljsLang = hljsAuto ? hljsConfidentLanguage(hljsAuto) : "";
 	const lang = shebang || (shell
 		? (style === "$" ? "sh" : "powershell")
-		: best > 0 && scores.filter((n) => n === best).length === 1 ? LANG[scores.indexOf(best)][0] : "");
+		: hljsLang || keywordLang);
 	const content = bodies.join("\n");
 	return { content, lang, cleanup: hasCR || content !== text };
 }

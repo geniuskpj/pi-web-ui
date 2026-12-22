@@ -54,6 +54,9 @@ import { inlineTextAttachments, splitFileAttachments, fenceCode, type FileAttach
 // stripping, so their internal imports carry .ts specifiers).
 import { readDeviceText, isDeviceTextCandidate, deviceName, uniquePath, utf8Bytes, DEVICE_MAX, DEVICE_TOTAL_MAX, PASTE_OFFER_BYTES } from "./device-attachments.ts";
 import { parseClipboardCode } from "./clipboard-code.ts";
+// OPTIONAL paste language detection: hljs is already in the bundle (markdown.ts/file-picker); the
+// parser only uses it when injected here — dominance-gated, size-capped, keyword table otherwise
+import hljs from "highlight.js";
 const ARG_PREVIEW_MAX = 160;
 const OUTPUT_TAIL_MAX = 2000;
 const PARTIAL_STORE_MAX = 4096; // cap UI-only partial strings (bash can stream MBs)
@@ -2170,7 +2173,7 @@ export function Editor({
 		}
 		const raw = e.clipboardData?.getData("text/plain") || "";
 		if (!raw || routedFile) return; // mixed clipboard: files routed, text pastes natively
-		const parsed = parseClipboardCode(raw);
+		const parsed = parseClipboardCode(raw, { hljs }); // hljs: optional detection + markdown guard
 		if (!parsed) return; // prose / weak evidence / over budget → native paste
 		e.preventDefault(); // we own this paste from here on
 		if (!parsed.cleanup && utf8Bytes(raw) < PASTE_OFFER_BYTES) {
@@ -2178,7 +2181,8 @@ export function Editor({
 			// VISIBLE preview icon in the composer AND a collapsible attachment in the sent bubble
 			// (user report 2026-12-22: auto-fencing was invisible — no chip, no icon). The chip rides
 			// into the prompt through the same inline wire format, so the model sees identical bytes.
-			const ext = parsed.lang === "powershell" ? "ps1" : parsed.lang || "txt";
+			// hljs ids → file extensions (astra: alias completeness for hljs-detected languages)
+			const ext = ({ powershell: "ps1", objectivec: "m", ruby: "rb", vbnet: "vb" } as Record<string, string>)[parsed.lang] || parsed.lang || "txt";
 			// budget/count rejection falls back to fenced insertion — the paste is never swallowed
 			if (!onDeviceText(`pasted-code.${ext}`, parsed.content)) insertFenced(parsed.content, parsed.lang);
 		} else {

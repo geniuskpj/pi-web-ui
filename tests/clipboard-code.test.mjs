@@ -87,6 +87,33 @@ ok(!!tw && tw.content === "const a = 1;   \nconst b = 2;  \t\n", "trailing white
 const twPlain = parseClipboardCode("const a = 1;   \nconst b = 2;  \t\nrender(a + b);");
 ok(!!twPlain && twPlain.cleanup === false && twPlain.content.includes("1;   "), "trailing WS on clean code: preserved, no offer needed");
 
+// --- OPTIONAL hljs detection: injected instance, dominance-gated, markdown guard ---
+// (the module NEVER imports highlight.js — the caller decides; all tests above run without it)
+const hljsStub = (result) => ({ highlightAuto: () => result });
+const jsPaste = parseClipboardCode("const x = 1;\nconst y = x + 1;\nrender(x + y);", { hljs: hljsStub({ language: "javascript", relevance: 7, secondBest: { language: "json", relevance: 3 } }) });
+ok(!!jsPaste && jsPaste.lang === "js", "dominant hljs javascript → js tag (alias)");
+const tie = parseClipboardCode("const x = 1;\nconst y = x + 1;\nrender(x + y);", { hljs: hljsStub({ language: "css", relevance: 5, secondBest: { language: "less", relevance: 5 } }) });
+ok(!!tie && tie.lang === "js", "a TIED hljs winner is ignored → keyword table keeps js");
+const yaml = parseClipboardCode("services:\n  web:\n    image: nginx:latest\n    ports:\n      - \"8080:80\"", { hljs: hljsStub({ language: "yaml", relevance: 5, secondBest: { language: "makefile", relevance: 2 } }) });
+// structural gate: yaml has no OPEN/SHAPE evidence — hljs cannot rescue an abstained paste
+ok(yaml === undefined, "hljs refines the tag of RECOGNIZED pastes only, it never creates one");
+const mdDocs = parseClipboardCode("## Settings\n\n    [tool]\n    name = \"demo\"\n    mode = \"fast\"", { hljs: hljsStub({ language: "less", relevance: 6, secondBest: { language: "markdown", relevance: 6 } }) });
+ok(mdDocs === undefined, "near-tied markdown runner-up → DOCS, abstain (markdown guard)");
+// markdown-TOP guard must fire on an input that WOULD be recognized without hljs (astra: the
+// mdTop probe abstained structurally first and never reached the guard)
+const mdTop = parseClipboardCode("const x = 1;\nconst y = 2;\nrender(x + y);", { hljs: hljsStub({ language: "markdown", relevance: 8, secondBest: { language: "javascript", relevance: 3 } }) });
+ok(mdTop === undefined, "markdown top → abstain (on an input that is otherwise recognized)");
+ok(!!parseClipboardCode("const x = 1;\nconst y = 2;\nrender(x + y);"), "the same input without hljs is recognized (proves the guard did the abstaining)");
+const shebangWins = parseClipboardCode("#!/usr/bin/env python3\nprint('x')\nprint('y')", { hljs: hljsStub({ language: "markdown", relevance: 9, secondBest: { language: "less", relevance: 8 } }) });
+ok(!!shebangWins && shebangWins.lang === "py", "an explicit shebang outranks the hljs markdown guard");
+// two declarations give solid evidence (opens >= 2) — a lone const does not (opens=1, shapes=0)
+const bigPaste = "const a = 1;\nconst b = 2;\n" + "// x\n".repeat(11000); // > 20000 chars: hljs skipped entirely
+let hljsCalls = 0;
+const counting = { highlightAuto: () => { hljsCalls++; return { language: "css", relevance: 9 }; } };
+const big = parseClipboardCode(bigPaste, { hljs: counting });
+ok(hljsCalls === 0, "hljs is skipped above the 20k size cap");
+ok(!!big && big.lang === "js", "keyword table still tags big pastes");
+
 // --- budgets bound the WORK ---
 eq(parseClipboardCode("x".repeat(256 * 1024 + 1)), undefined, "byte cap abstains");
 eq(parseClipboardCode("x\r".repeat(20001)), undefined, "lone-CR line-count cap abstains (sol #7)");
