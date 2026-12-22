@@ -935,6 +935,13 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 	 *  rejected, so the caller can keep the native paste instead of swallowing it (sol #2). */
 	const acceptDeviceFile = (file: File): boolean => {
 		if (!file || !file.size) { note("that file is empty"); return false; }
+		// IMAGE BRANCH (2026-12-22 user report: "attaching image is not working" — 📎 → This device
+		// routed EVERY pick through the device-TEXT gates, and isDeviceTextCandidate can never
+		// accept image/*, so a picked photo died with "does not look like text" while paste,
+		// drag-drop and the workspace picker all still attached images fine). Route images into
+		// the SAME funnel those use: encodeForModel + /media upload + chip. The image cap and
+		// send barrier are owned by addAttachment itself.
+		if (file.type.startsWith("image/")) { void addAttachment(file.name || "device-image", { blob: file }); return true; }
 		if (file.size > DEVICE_MAX) { note(`"${file.name}" is over 256 KiB — device files inline into the prompt, keep them small`); return false; }
 		if (!isDeviceTextCandidate(file)) { note(`"${file.name}" does not look like text — supported: code, md, json, csv, log, …`); return false; }
 		if (deviceSlotFull()) { note(`max ${MAX_TEXT_ATTACH} text files`); return false; }
