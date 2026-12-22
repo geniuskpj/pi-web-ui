@@ -2174,7 +2174,13 @@ export function Editor({
 		if (!parsed) return; // prose / weak evidence / over budget → native paste
 		e.preventDefault(); // we own this paste from here on
 		if (!parsed.cleanup && utf8Bytes(raw) < PASTE_OFFER_BYTES) {
-			insertFenced(parsed.content, parsed.lang); // formatting-only: content === raw
+			// recognized clean paste → attach as a `pasted-code.<ext>` chip: gives the paste a
+			// VISIBLE preview icon in the composer AND a collapsible attachment in the sent bubble
+			// (user report 2026-12-22: auto-fencing was invisible — no chip, no icon). The chip rides
+			// into the prompt through the same inline wire format, so the model sees identical bytes.
+			const ext = parsed.lang === "powershell" ? "ps1" : parsed.lang || "txt";
+			// budget/count rejection falls back to fenced insertion — the paste is never swallowed
+			if (!onDeviceText(`pasted-code.${ext}`, parsed.content)) insertFenced(parsed.content, parsed.lang);
 		} else {
 			onPasteOffer({ raw, content: parsed.content, lang: parsed.lang, cleanup: parsed.cleanup });
 		}

@@ -49,8 +49,10 @@ const ZWSP = "\u200b";
 /** An already-fenced paste is what the user meant — never touch it. */
 const FENCED = /(?:^|\n)[ \t]*(?:`{3,}|~{3,})/;
 const OPEN_RE = /^(?:export\s+)?(?:const|let|var|function|class|interface|type|def|import|from)\s+\w/;
-/** Structural shapes only — NO bare trailing `[;{}]` (punctuation alone proves nothing, astra). */
-const SHAPE_RE = /^(?:[\w.$]+(?:\[[^\]]+\])?\s*(?:=(?!=)|\([^)]*\)\s*[;{]?$)|(?:if|for|while)\s*[( ])/;
+/** Structural shapes only — NO bare trailing `[;{}]` (punctuation alone proves nothing, astra).
+ *  A declaration keyword opening a block ("class Foo {", "interface Bar {") counts too — without
+ *  it a class definition abstained and the paste fell through to native text (user report). */
+const SHAPE_RE = /^(?:[\w.$]+(?:\[[^\]]+\])?\s*(?:=(?!=)|\([^)]*\)\s*[;{]?$)|(?:if|for|while)\s*[( ]|\b(?:class|interface|enum|struct|impl)\b[^;\n]*\{[ \t]*$)/;
 const LANG: ReadonlyArray<readonly [string, RegExp]> = [
 	["ts", /^(?:export\s+)?(?:interface|type)\s+\w|^(?:const|let)\s+\w+\s*:/],
 	["js", /^(?:export\s+)?(?:const|let|function)\s+\w|=>/],

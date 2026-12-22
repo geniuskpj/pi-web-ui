@@ -48,6 +48,13 @@ eq(parseClipboardCode("$ one line"), undefined, "single prompted line abstains (
 const c1 = parseClipboardCode("const x = 1;\nconst y = x + 1;\nif (y > 2) {\n  x = 0;\n}");
 ok(!!c1 && c1.cleanup === false && c1.content.includes("const x = 1;"), "clean code recognized, content untouched");
 ok(c1 && (c1.lang === "js" || c1.lang === "ts"), "clean code tagged js/ts");
+// function/def/class definitions MUST parse (user report: these pastes fell through to native text)
+const fn = parseClipboardCode("function hello() {\n  console.log(\"hi\");\n}");
+ok(!!fn && fn.cleanup === false && fn.lang === "js", "function definition block recognized");
+const df = parseClipboardCode("def greet(name):\n    print(name)\n    return True");
+ok(!!df && df.cleanup === false && df.lang === "py", "python def block recognized");
+const cls = parseClipboardCode("class Foo {\n  bar() {}\n}");
+ok(!!cls && cls.cleanup === false, "class block recognized (bar() {} alone scored no shape)");
 eq(parseClipboardCode("This is plain prose. It has sentences.\nAnother line of prose follows here."), undefined, "prose abstains");
 
 // --- shebang: physical line 0, column 0 ONLY ---
