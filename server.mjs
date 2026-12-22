@@ -1509,14 +1509,21 @@ async function loadPiExtensions() {
 	for (const f of staged) {
 		try { fs.copyFileSync(path.join(AGENT_DIR, "extensions", f), path.join(EXT_STAGE, "extensions", f)); } catch (err) { extensionErrors.push(`${f}: copy failed: ${err.message}`); }
 	}
+	// REGISTRY SWAP (2026-12-22 review, verified): the old code APPENDED to extensionTools on
+	// every load — after a reload .find() kept executing the FIRST (stale) tool forever, a
+	// deleted extension stayed live, and a failed init left its half-registered tools behind.
+	// Build the registry OFF to the side (per-file, so a throw discards that file's tools) and
+	// swap atomically at the end — no window with an empty/partial registry, and running
+	// sessions keep the toolset they were constructed with.
+	const loaded = [];
 	for (const f of staged) {
-		const toolsBefore = extensionTools.length;
+		const fileTools = [];
 		try {
 			// ?r= nonce: Node's ESM cache keys on the full URL — without it a re-import of the same
 		// path returns the FIRST instance and a reload would silently serve stale extension code
 		const mod = await import(pathToFileURL(path.join(EXT_STAGE, "extensions", f)).href + "?r=" + extReloadNonce);
 			if (typeof mod.default !== "function") throw new Error("no default export function");
-			const pi = new Proxy({ registerTool: (t) => extensionTools.push({ ...t, _from: f }), cwd: WORKSPACE_DIR, agentDir: AGENT_DIR }, {
+			const pi = new Proxy({ registerTool: (t) => fileTools.push({ ...t, _from: f }), cwd: WORKSPACE_DIR, agentDir: AGENT_DIR }, {
 				get: (o, k) => {
 					if (k in o) return o[k];
 					// loud, not silent: an extension calling unimplemented pi.* APIs must
@@ -1525,12 +1532,15 @@ async function loadPiExtensions() {
 				},
 			});
 			await mod.default(pi);
-			console.log(`[ext] ${f}: ${extensionTools.length - toolsBefore} tool(s)`);
+			loaded.push(...fileTools);
+			console.log(`[ext] ${f}: ${fileTools.length} tool(s)`);
 		} catch (err) {
 			extensionErrors.push(`${f}: ${err?.message || err}`);
 			console.warn(`[ext] ${f} failed: ${err?.message || err}`);
 		}
 	}
+	extensionTools.length = 0;
+	for (const t of loaded) extensionTools.push(t);
 }
 function normalizeToolResult(r) {
 	if (r && Array.isArray(r.content)) return r;
@@ -2138,11 +2148,16 @@ function ipAddressBlocked(raw) {
 	if (!hx) return true;
 	if (hx.every((g) => g === 0)) return true; // "0:0:...:0" spelling of ::
 	if (hx.slice(0, 7).every((g) => g === 0) && hx[7] === 1) return true; // "0:0:...:1" spelling of ::1
-	if (hx[5] === 0xffff) return ipv4Blocked(hx[6] >>> 8, hx[6] & 255); // mapped hex ("::ffff:7f00:1")
+	// HEXTET FIX (2026-12-22, verified live): expandV6 returns 16-BIT hextets, but these checks
+	// compared them against 8-BIT byte values — fd00::1 (hx[0] = 0xfd00) failed "<= 0xfd", so
+	// EVERY ULA/link-local/multicast address sailed through the SSRF depth-2 gate. Compare on
+	// 16 bits (bit-masked ranges), and require groups 0-4 to be zero before the mapped-v4 test
+	// (a ULA like fd00:1:2:3:4:ffff:8.8.8.8 must not early-return false via the mapped branch).
+	if (hx[5] === 0xffff && hx.slice(0, 5).every((g) => g === 0)) return ipv4Blocked(hx[6] >>> 8, hx[6] & 255); // mapped hex ("::ffff:7f00:1")
 	if (hx[0] === 0x2002) return ipv4Blocked(hx[1] >>> 8, hx[1] & 255); // 6to4 embedded v4 ("2002:7f00:1::")
-	if (hx[0] >= 0xfc && hx[0] <= 0xfd) return true; // fc00::/7 unique-local
-	if (hx[0] === 0xfe && (hx[1] & 0xc0) === 0x80) return true; // fe80::/10 link-local
-	if (hx[0] === 0xff) return true; // ff00::/8 multicast
+	if ((hx[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local (fc00-fdff)
+	if ((hx[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local (fe80-febf)
+	if ((hx[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
 	return false;
 }
 
@@ -2729,6 +2744,11 @@ function syncConn(ws) {
 function agentConn(ws) {
 	console.log("[agent-ws] client connected");
 	let currentSession = null;
+	// ATTACH GENERATION (2026-12-22 review, P0): message handlers run CONCURRENTLY — a second
+	// attach while the first is still awaiting storeOp would otherwise let the first handler's
+	// continuation run against the NEW currentSession and initialize it with the OLD session's
+	// messages (permanent transcript pollution). Every await below re-checks the generation.
+	let attachGen = 0;
 	// per-CONNECTION reduction state (two devices on one session may want different modes).
 	// `null` config ⇒ pass-through, i.e. today's behaviour, at the cost of one `if` per frame.
 	const reduction = { cfg: null, reducer: createStreamReducer(null) };
@@ -2740,22 +2760,25 @@ function agentConn(ws) {
 				case "attach": {
 					if (currentSession) detachAgentClient(currentSession, ws);
 					currentSession = String(m.sessionId || "").slice(0, 80) || crypto.randomUUID();
-					attachAgentClient(currentSession, ws);
+					const sessionId = currentSession; // captured: the shared binding moves under concurrent frames (see attachGen)
+					const gen = ++attachGen;
+					attachAgentClient(sessionId, ws);
 					// A NEW SESSION IS A BOUNDARY: reset the per-connection reducer, or the first message_start
 					// in the new session would flush the OLD session's held text (tagged with the new id) into
 					// the chat (review report.md M2, 2026-10-27). Seeding happens right after the attach
 					// snapshot is delivered (below), synchronously enough that no event can slip in between.
 					if (ws.__reducer?.enabled) {
 						ws.__reducer.reset();
-						ws.__reducer.seed(agentHub.streamingSnapshot(currentSession));
+						ws.__reducer.seed(agentHub.streamingSnapshot(sessionId));
 					}
-					agentHub.emitRuntime(currentSession); // clients count changed (fable5) — MUST go through the hub so seq advances
+					agentHub.emitRuntime(sessionId); // clients count changed (fable5) — MUST go through the hub so seq advances
 					// ALWAYS ensure the hub session exists — fresh sessions have no store
 					// entry, and set-thinking/prompt assume a registered agent (2026-10-21)
 					try {
-						const prev = await storeOp("get", { id: currentSession });
+						const prev = await storeOp("get", { id: sessionId });
+						if (gen !== attachGen || currentSession !== sessionId) break; // superseded by a newer attach — discard this stale continuation
 						if (prev?.messages && prev?.metadata) {
-						agentHub.getSession(currentSession, {
+						agentHub.getSession(sessionId, {
 							modelId: prev.metadata.modelId,
 							thinkingLevel: prev.metadata.thinkingLevel,
 							title: prev.metadata.title,
@@ -2766,7 +2789,7 @@ function agentConn(ws) {
 						} else {
 						// fresh session: honor the client's chosen model/effort (grok r3:
 						// otherwise the UI shows model A while the first prompt runs model B)
-						agentHub.getSession(currentSession, { modelId: m.modelId, thinkingLevel: m.thinkingLevel });
+						agentHub.getSession(sessionId, { modelId: m.modelId, thinkingLevel: m.thinkingLevel });
 						}
 					} catch (err) { console.warn("[agent-ws] cold-load:", err.message); }
 					// TAIL-FIRST ATTACH (2026-10-24): a client that advertises tailFirst gets
@@ -2778,8 +2801,11 @@ function agentConn(ws) {
 					// redaction is what writes media blobs — so the device's choice must be in force first.
 					// The client sends it with the attach frame (and re-sends it on every state frame).
 					if (m.imageRetention) ws.__mediaRetention = m.imageRetention === "browser" ? "browser" : "server";
-					if (ws.__mediaRetention) agentHub.setMediaRetention(currentSession, socketId(ws), ws.__mediaRetention);
-					await agentHub.attach(currentSession, (msg) => safeSend(ws, msg), { tailFirst: !!m.tailFirst, haveTo: Number(m.haveTo) || 0 });
+					if (ws.__mediaRetention) agentHub.setMediaRetention(sessionId, socketId(ws), ws.__mediaRetention);
+					// sender guard: a superseded attach's hub callback must not bleed the old session's
+					// frames into a socket that has moved on (the hub may keep the subscription until the
+					// session is discarded — this check makes that harmless)
+					await agentHub.attach(sessionId, (msg) => { if (currentSession === sessionId) safeSend(ws, msg); }, { tailFirst: !!m.tailFirst, haveTo: Number(m.haveTo) || 0 });
 					break;
 				}
 				case "prompt": {

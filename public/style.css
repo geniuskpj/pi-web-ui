@@ -1355,7 +1355,23 @@ html.dark .pw-preview-md {
 	display: flex;
 	flex-direction: column;
 	min-width: 0;
+	min-height: 0; /* height-chain: without this the preview column grows to content and nothing overflows */
 	padding-left: 12px;
+}
+
+/* HEIGHT-CHAIN FIX (2026-12-22, user report: the viewer lost its scrollbar): .pw-ws-body is a
+   plain BLOCK child of the fixed-height .pw-file-dialog — its content-based flex minimum
+   (min-height: auto) grew the whole column past the dialog height, and the dialog's
+   overflow:hidden then clipped it. Result: no element in the chain ever overflowed → no
+   scrollbar anywhere (the SCROLLBAR HARDENING colors above were correct but unreachable).
+   Propagate the dialog's height down: ws-body becomes a bounded flex column (its own height
+   comes from the dialog's align-items stretch, now unblocked by min-height:0), .pw-file-panes
+   flex:1+min-height:0 then bounds .pw-file-preview (min-height:0), whose .pw-preview-* panes
+   (flex:1 + min-height:0 + overflow-y:auto) finally scroll — with the visible thumbs. */
+.pw-file-dialog .pw-ws-body {
+	display: flex;
+	flex-direction: column;
+	min-height: 0;
 }
 .pw-preview-head {
 	display: flex;
