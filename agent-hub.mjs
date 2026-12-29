@@ -26,6 +26,7 @@ import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { streamGoogle } from "./lib/google-generative.mjs";
 import { AUTO_RETRY_DEFAULTS, retryWaitMs } from "./lib/retry-policy.mjs";
 import { clampThinkingLevelForModel } from "./lib/thinking-levels.mjs";
+import { SESSION_ID_RE } from "./session-id.mjs";
 import crypto from "node:crypto";
 
 const HOT_AGENT_CAP = 10;
@@ -258,6 +259,11 @@ export class AgentHub {
 	}
 
 	getSession(sessionId, { modelId, model: modelObject = null, streamFn = null, thinkingLevel, title, messages, rewriteSeq, rewrittenFrom, role = null, parentSession = null } = {}) {
+		// (neon part_00 S-01) EVERY external id funnels through here or attach — gate BEFORE
+		// discarded.delete() so a crafted id can never reach the store/backup boundaries.
+		if (typeof sessionId !== "string" || !SESSION_ID_RE.test(sessionId)) {
+			throw new Error(`invalid session id "${String(sessionId).slice(0, 24)}"`);
+		}
 		this.discarded.delete(sessionId); // explicit re-open undeletes
 		let entry = this.sessions.get(sessionId);
 		if (!entry) {
@@ -358,7 +364,11 @@ export class AgentHub {
 			entry.peerJournal = [];         // this session's OWNS children (parents only)
 			// a peer inherits the PARENT's retention (grok pre-restart review: this line used to be a no-op,
 			// so a child of a "browser" session would persist its own images under the process default)
-			if (role && parentSession) entry.retention = this.sessions.get(parentSession)?.retention || undefined;
+			if (role && parentSession && this.sessions.has(parentSession)) {
+				// (neon part_00 S-02) inherit the parent's EFFECTIVE retention (votes + sticky), not the
+				// sticky field alone — a browser-vote parent must not spawn a peer that persists to disk
+				entry.retention = this.mediaPersistFor(parentSession) ? "server" : "browser";
+			}
 			if (title) entry.title = title; // sticky-title source (mirror metadata)
 			this.sessions.set(sessionId, entry);
 
@@ -503,6 +513,7 @@ export class AgentHub {
 	 * model can read), never throws — a prompt that delegates in a loop must not take the server down.
 	 */
 	spawnPeer(parentId, { role, task, model = null, thinking = null, depth = 0 } = {}) {
+		// (neon part_00 S-01) the parent id reaches store/backup boundaries — same gate as getSession
 		const parent = this.sessions.get(parentId);
 		if (!parent) return { ok: false, reason: "no live session to delegate from" };
 		if (!role) return { ok: false, reason: "unknown role — use subagent({action:\"list\"}) to see the available roles" };
@@ -523,7 +534,7 @@ export class AgentHub {
 		parent.peerJournal = appendJournal(parent.peerJournal || [], entry, { keep: this.peerLimits.journalKeep });
 		// DURABLE BEFORE THE RUN: the journal must be on disk while the child runs, or a crash leaves no
 		// trace of the spawn and the boot reconcile cannot answer the dangling tool call (D11/C18)
-		this.persistSession(parentId, true);
+		void this.persistSession(parentId, true)?.catch?.((err) => console.error("[hub] peer persist failed:", err?.message || err)); // (neon part_01 C-02) real promise now — catch the fire-and-forget
 		return spawned;
 	}
 
@@ -578,8 +589,13 @@ export class AgentHub {
 			await this.prompt(childId, peer.task);
 			await this._awaitPeerEnd(childId, peer.signal);
 			const last = [...entry.agent.state.messages].reverse().find((m) => m.role === "assistant");
-			const failed = !!last?.errorMessage || last?.stopReason === "error";
-			const status = peer.signal?.aborted ? "aborted" : failed ? "error" : "ok";
+			// (neon part_01 C-05) an ABORTED or EMPTY run is not "ok": stopReason "aborted" without the
+			// supervisor signal, a missing/last non-assistant message, and an errorMessage are all real
+			// outcomes the parent must see — the "(the peer returned no text)" fallback no longer masks
+			// them as success.
+			const abortedRun = peer.signal?.aborted || last?.stopReason === "aborted";
+			const failed = !last || last.role !== "assistant" || !!last.errorMessage || last?.stopReason === "error";
+			const status = abortedRun ? "aborted" : failed ? "error" : "ok";
 			return {
 				status,
 				error: failed ? (last?.errorMessage || "the peer's run failed") : null,
@@ -589,7 +605,7 @@ export class AgentHub {
 		} finally {
 			off();
 			peer.signal?.removeEventListener?.("abort", onAbort);
-			try { this.persistSession(childId, true); } catch { /* best effort: the child's own write */ }
+			try { this.persistSession(childId, true)?.catch?.((err) => console.error("[hub] peer flush failed:", err?.message || err)); } catch { /* best effort: the child's own write */ }
 		}
 	}
 
@@ -787,8 +803,12 @@ export class AgentHub {
 	 */
 	_bindAgent(entry, sessionId) {
 		const agent = entry.agent;
-			agent.subscribe((event) => {
-				entry.seq += 1;
+		const unsub = agent.subscribe((event) => {
+			// (neon part_01 C-01) a REPLACED agent (force-kill) or a discarded session must not keep
+			// mutating the entry: late events from the OLD agent would append into the NEW agent's
+			// state, bump seq, and schedule retries for a run that no longer exists.
+			if (entry.agent !== agent || this.sessions.get(sessionId) !== entry) return;
+			entry.seq += 1;
 				// runtime status (fable5 design): BOUNDARY events emit a tiny
 				// {type:"runtime"} delta frame to ALL devices; message_update only
 				// refreshes the in-memory lastText preview, broadcast ≤ once per 2s
@@ -876,34 +896,49 @@ export class AgentHub {
 				// the 400ms-debounced 5MB put was still in flight; a turn boundary is the
 				// one point users cannot afford to lose)
 				if (event.type === "message_end" && event.message?.role === "user") {
-					this.persistSession(sessionId, true);
+					void this.persistSession(sessionId, true).catch((err) => console.error("[hub] persist failed:", err?.message || err));
 				} else if (event.type === "agent_end") {
-					this.persistSession(sessionId, true);
+					void this.persistSession(sessionId, true).catch((err) => console.error("[hub] persist failed:", err?.message || err));
 				} else if (event.type === "message_end") {
 					this.persistSession(sessionId, false);
 				}
-			});
+		});
+		return unsub; // (neon part_01 C-01) the JSDoc promised this — force-kill/discard/evict call it
 	}
 
 	persistSession(sessionId, immediate = false) {
 		const entry = this.sessions.get(sessionId);
-		if (!entry) return;
-		clearTimeout(entry.persistTimer);
-		clearTimeout(entry.persistMaxTimer);
+		if (!entry) return Promise.resolve(); // (neon follow-up) callers chain .catch on the return
 		if (immediate) {
-			return this._writeSession(sessionId);
+			return this._writeSession(sessionId); // (neon part_01 C-02) the REAL persist promise — await it
 		}
-		entry.persistTimer = setTimeout(() => this._writeSession(sessionId), 400); // debounced: fire-and-forget
-		// maxWait: a burst of message_end events can't push the flush out forever
-		entry.persistMaxTimer = setTimeout(() => this._writeSession(sessionId), 2000);
+		// (neon part_01 R-01) the OLD code reset BOTH timers on every event: a burst of message_end
+		// every <400ms postponed the flush INDEFINITELY (maxWait never fired) and a single event
+		// double-flushed 2s later. The debounce resets per event; maxWait starts ONCE per dirty
+		// period and is cleared by the flush itself (in _writeSession).
+		if (!entry.persistMaxTimer) {
+			entry.persistMaxTimer = setTimeout(() => {
+				void this._writeSession(sessionId)?.catch?.((err) => console.error("[hub] persist failed:", err?.message || err));
+			}, 2000);
+		}
+		clearTimeout(entry.persistTimer);
+		entry.persistTimer = setTimeout(() => {
+			void this._writeSession(sessionId)?.catch?.((err) => console.error("[hub] persist failed:", err?.message || err));
+		}, 400); // debounced
 	}
 
 	_writeSession(sessionId) {
 		const entry = this.sessions.get(sessionId);
-		if (!entry) return;
-		if (this.discarded.has(sessionId)) return; // deleted — never resurrect (grok r3 Q3)
+		if (!entry) return Promise.resolve();
+		clearTimeout(entry.persistTimer); // (neon part_01 R-01) a real flush clears BOTH — no duplicate save
+		clearTimeout(entry.persistMaxTimer);
+		entry.persistTimer = null;
+		entry.persistMaxTimer = null;
+		if (this.discarded.has(sessionId)) return Promise.resolve(); // deleted — never resurrect (grok r3 Q3)
 		const state = entry.agent.state;
-		if (!state.messages.some((m) => m.role === "user")) return; // nothing to persist — empty/model-only sessions must not pollute the list (grok r3 Q5)
+		// (neon part_01 C-02 follow-up) EVERY path returns a promise — persistSession(immediate) chains
+		// .catch on it, and a bare `return` here crashed the caller with TypeError on .catch
+		if (!state.messages.some((m) => m.role === "user")) return Promise.resolve(); // nothing to persist — empty/model-only sessions must not pollute the list (grok r3 Q5)
 		const now = new Date().toISOString();
 		const firstUser = state.messages.find((m) => m.role === "user");
 		const title = firstUser ? extractPreviewText(firstUser.content) || "Session" : "Session";
@@ -929,8 +964,12 @@ export class AgentHub {
 			if (!out.timestamp) out.timestamp = Date.now();
 			lines.push(JSON.stringify(out));
 		}
-		this.persist(sessionId, lines.join("\n") + "\n").catch((err) => {
+		// (neon part_01 C-02) the REAL persist promise — Promise.resolve normalizes test stubs that
+		// return undefined; log + RETHROW so awaiting callers (retry/compact) see the failure and
+		// fire-and-forget callers must attach their own .catch
+		return Promise.resolve(this.persist(sessionId, lines.join("\n") + "\n")).catch((err) => {
 			console.error(`Failed to persist session ${sessionId}:`, err);
+			throw err;
 		});
 	}
 
@@ -1182,6 +1221,11 @@ export class AgentHub {
 			dropped++;
 		}
 		if (dropped) {
+			// (neon part_01 C-11) the rewrite point is the length AFTER the pops but BEFORE the
+			// synthetic toolResults are appended: everything at/after this index is new-or-replaced
+			// for the client, everything below it is identity-stable. The old code passed msgs.length
+			// AFTER the insertion — clients kept their stale failed messages at those indices.
+			const firstChanged = msgs.length;
 			// REPAIR v2 (user report 2026-10-24: "toolcall and assistant turn removed
 			// after clicking retry after 429"): a run that died mid-tool-round leaves
 			// an assistant message whose toolCall never got a toolResult. The old
@@ -1214,7 +1258,7 @@ export class AgentHub {
 				break; // only the LAST assistant can dangle — earlier rounds are paired, else the run would have failed there
 			}
 			entry.mutateEpoch = (entry.mutateEpoch || 0) + 1;
-			this._bumpRewrite(entry, msgs.length); // tail-first cache: rewrite point = post-drop length
+			this._bumpRewrite(entry, firstChanged); // (see above) the post-pop length, NOT the post-insert length
 		}
 		return dropped;
 	}
@@ -1324,6 +1368,7 @@ export class AgentHub {
 			const e = this.sessions.get(sessionId);
 			if (!e || e.stopToken !== stopToken) return; // a new run started — never kill it for the old Stop
 			if (e.runtime?.status !== "idle") this._forceKill(sessionId, `still streaming ${(grace / 1000).toFixed(1)}s after Kill`);
+			void this.persistSession(sessionId, true)?.catch?.((err) => console.error("[hub] kill-flush failed:", err?.message || err));
 		}, grace).unref?.();
 	}
 
@@ -1947,10 +1992,11 @@ export class AgentHub {
 			const keptMsgs = msgs.slice(cut).map((m) => { const c = { ...m }; if (Array.isArray(c.content)) c.content = JSON.parse(JSON.stringify(c.content)); return c; });
 			entry.agent.state.messages = [summaryMsg, ...keptMsgs];
 			entry.mutateEpoch = (entry.mutateEpoch || 0) + 1;
-			// tail-first cache: the summary is INSERTED at index `from` — seqs [0, from)
-			// keep their lines (identity-stable), everything from `from` on is renumbered.
-			// Chunks below `from` survive; chunks overlapping the span are invalidated.
-			this._bumpRewrite(entry, from);
+			// tail-first cache (neon part_02 C-10): the summary REPLACES index 0 whenever a summary
+			// already existed — the only identity-stable prefix is [0, 0). Bump from 0 so clients
+			// never keep a stale previous summary. (The summarized SPAN is `from`..cut — different
+			// concept from the cache-invalidation point.)
+			this._bumpRewrite(entry, 0);
 			entry.pendingPrompt = null; entry.pendingPromptMessage = null; entry.followUpCount = 0; entry.runtime.pendingPrompts = 0;
 			this.emitRuntime(sessionId); this.emitSteering(sessionId);
 			await this.persistSession(sessionId, true);
@@ -1981,6 +2027,8 @@ export class AgentHub {
 	_forceKill(sessionId, why = "the run did not confirm the stop") {
 		const entry = this.sessions.get(sessionId);
 		if (!entry) return false;
+		// (neon part_01 S-01) the id reaches the store via _writeSession — same gate as getSession
+		if (typeof sessionId !== "string" || !SESSION_ID_RE.test(sessionId)) return false;
 		if (entry.runtime?.status !== "running" && !entry.agent.state.isStreaming) return false;
 		const dead = entry.agent;
 		try { entry.unsub?.(); } catch { /* already detached */ }
@@ -2138,6 +2186,9 @@ export class AgentHub {
 		const entry = this.sessions.get(sessionId);
 		this.discarded.add(sessionId);
 		if (!entry) return;
+		// (neon part_01 C-01 + R-03) detach FIRST: a late event from a dying agent must not mutate
+		// an entry being removed (or a same-id session recreated later)
+		try { entry.unsub?.(); } catch { /* already detached */ }
 		this._cancelAutoRetry(entry);
 		try { if (entry.agent.state.isStreaming) entry.agent.abort(); } catch { /* already dead */ }
 		if (entry.previewTimer) { clearTimeout(entry.previewTimer); entry.previewTimer = null; }
@@ -2174,34 +2225,44 @@ export class AgentHub {
 	evict() {
 		const now = Date.now();
 		for (const [id, entry] of this.sessions) {
-			const busy = entry.agent.state.isStreaming;
-			if (busy) continue;
+			// (neon part_02 R-01) evict only TRUE zombies: no clients, no run (lock), no compact, no
+			// in-flight hydration, no pending retry — evicting those would lose live state
+			const held = this.subscribers.get(id)?.size > 0 || entry.compacting || entry.promptLock
+				|| entry.hydrated === false || entry.pendingPrompt || entry.retryTimer || entry.retryPending;
+			if (entry.agent.state.isStreaming || held) continue;
 			if (now - entry.lastActivity > IDLE_EVICT_MS) {
-				this._writeSession(id); // force-flush pending debounce
+				void this._writeSession(id)?.catch?.((err) => console.error("[hub] evict-flush failed:", err?.message || err)); // force-flush pending debounce
+				try { entry.unsub?.(); } catch { /* already detached */ }
 				this.sessions.delete(id);
 				this.subscribers.delete(id); // SSE subscribers die with the session
 				this.mediaRetention.delete(id); // (the sticky choice went to disk with the session file)
-			this._peerEmitAt?.delete(id);
+				this._peerEmitAt?.delete(id);
 				console.info(`[agent-hub] evicted idle session ${id.slice(0, 8)}`);
 			}
 		}
 		// LRU cap on hot agents
-		const active = [...this.sessions.entries()].filter(([, e]) => !e.agent.state.isStreaming);
+		const active = [...this.sessions.entries()].filter(([id, e]) => !e.agent.state.isStreaming
+			&& !(this.subscribers.get(id)?.size > 0) && !e.compacting && !e.promptLock && e.hydrated !== false);
 		if (this.sessions.size > HOT_AGENT_CAP + 5) {
 			active.sort((a, b) => a[1].lastActivity - b[1].lastActivity);
 			const excess = this.sessions.size - HOT_AGENT_CAP;
 			for (let i = 0; i < excess && i < active.length; i++) {
-				const [id] = active[i];
-				this._writeSession(id);
+				const [id, e] = active[i];
+				void this._writeSession(id)?.catch?.((err) => console.error("[hub] evict-flush failed:", err?.message || err));
+				try { e.unsub?.(); } catch { /* already detached */ }
 				this.sessions.delete(id);
 				this.subscribers.delete(id);
+				this.mediaRetention.delete(id); // (neon part_02 R-02) the LRU path missed these two
+				this._peerEmitAt?.delete(id);
 			}
 		}
 	}
 
 	/** Flush everything (SIGINT/SIGTERM). */
 	flushAll() {
-		for (const id of this.sessions.keys()) this._writeSession(id);
+		for (const id of this.sessions.keys()) {
+			void this._writeSession(id)?.catch?.((err) => console.error(`[hub] flush failed for ${id.slice(0, 8)}:`, err?.message || err));
+		}
 	}
 
 	has(sessionId) {
