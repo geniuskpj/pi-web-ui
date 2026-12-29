@@ -2386,8 +2386,36 @@ function socketId(ws) {
 	return id;
 }
 
+// --- PEER TOOL PROMPT (user request 2026-12-2x): the subagent tool block is USER-EDITABLE without
+// touching code — the GUI binary makes source edits expensive to verify, and the wording is a taste
+// knob. Resolution order:
+//   1. PI_WEB_PEER_TOOLS_PROMPT      — literal template ("\n" escapes become real newlines)
+//   2. PI_WEB_PEER_TOOLS_PROMPT_FILE — a UTF-8 template file (multiline-friendly)
+//   3. <agentDir>/PEER_TOOLS_PROMPT.md — the default location (same dir as WEB_SYSTEM.md; the GUI
+//      exe shares this PI_DIR, so the file works for BOTH the source run and the packaged binary)
+//   4. the built-in template (DEFAULT_PEER_TOOLS_TEMPLATE in lib/peer-roles.mjs)
+// Placeholders: {{cwd}} (workspace root), {{tools}} ("- name: purpose" bullets — fail-open appended
+// when the template omits it), {{count}}. The file is re-read when mtime/size changes: edits apply
+// WITHOUT a restart. An empty file means "use the built-in".
+let peerToolsTemplateCache = { key: null, text: null };
+function peerToolsTemplate() {
+	const literal = process.env.PI_WEB_PEER_TOOLS_PROMPT;
+	if (literal && literal.trim()) return literal.replace(/\\n/g, "\n");
+	const file = process.env.PI_WEB_PEER_TOOLS_PROMPT_FILE || path.join(AGENT_DIR, "PEER_TOOLS_PROMPT.md");
+	try {
+		const st = fs.statSync(file);
+		const key = `${st.mtimeMs}-${st.size}`;
+		if (peerToolsTemplateCache.key === key) return peerToolsTemplateCache.text;
+		const text = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+		if (!text.trim()) return null;
+		peerToolsTemplateCache = { key, text };
+		return text;
+	} catch { return null; } // no file → the built-in default template
+}
+
 const agentHub = new AgentHub({
 	modelsStore: piModelsStore,
+	peerToolsTemplate,
 	getAuth: () => providerKeyMap(),
 	// global in-flight LLM cap (default 2, PI_WEB_LLM_CONCURRENCY=0 disables): the shared
 	// NVIDIA catalog drops requests at admission with 503 "queue max_wait_ms limit reached"

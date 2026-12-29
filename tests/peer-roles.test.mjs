@@ -97,6 +97,13 @@ Body.`);
 	const out = composeRolePrompt(app, { parentPrompt: "PARENT" });
 	check("S2 append = the parent prompt first, then the role", out.startsWith("PARENT") && out.includes("BODY"));
 	check("S3 an empty role body never yields an empty prompt", composeRolePrompt({ name: "x", body: "" }).includes("behave like the parent"));
+	// S8-S10: the USER-EDITABLE template (PI_WEB_PEER_TOOLS_PROMPT / PEER_TOOLS_PROMPT.md)
+	check("S8 a user template is honored verbatim with substitutions",
+		composeRolePrompt(role, { tools: [{ name: "read_file", description: "Read a text file." }], cwd: "C:/ws", template: "ONLY these: {{tools}} (root {{cwd}}, n={{count}})" }).includes("ONLY these: - read_file: Read a text file. (root C:/ws, n=1)"));
+	check("S9 a template WITHOUT {{tools}} still ships the inventory (fail-open)",
+		/^- read_file:/m.test(composeRolePrompt(role, { tools: [{ name: "read_file", description: "Read a text file." }], template: "TOOLS BELOW\n" })));
+	check("S10 an unknown-cwd template strips the empty Workspace line",
+		!/Workspace:/.test(composeRolePrompt(role, { tools: [{ name: "read_file", description: "Read." }], template: "Workspace: {{cwd}}\n{{tools}}" })));
 }
 
 // ── builtins + resolution ─────────────────────────────────────────────────

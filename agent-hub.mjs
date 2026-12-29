@@ -141,7 +141,7 @@ const serializeConversation = (messages) => {
 };
 
 export class AgentHub {
-	constructor({ modelsStore, getAuth, persist, broadcast, getTools, getSystemPrompt, defaultModelId, onRuntimeChange, loadMessages, summarize, backupMirror, versions, mediaDir, getRoles, peerLimits, arena, llmConcurrency }) {
+	constructor({ modelsStore, getAuth, persist, broadcast, getTools, getSystemPrompt, defaultModelId, onRuntimeChange, loadMessages, summarize, backupMirror, versions, mediaDir, getRoles, peerLimits, arena, llmConcurrency, workspaceDir = null, peerToolsTemplate = null }) {
 		this.modelsStore = modelsStore;
 		this.getAuth = getAuth;
 		this.persist = persist; // async (id, data, metadata) — worker store (atomic)
@@ -181,6 +181,8 @@ export class AgentHub {
 		// narrowed set (never `subagent`), a user session gets the bound `subagent` tool.
 		this.getTools = getTools || (() => []);
 		this.getRoles = getRoles || (() => null);   // (name) → role | null, from .pi/agents/*.md + builtins
+		this.workspaceDir = workspaceDir || null;   // the peer tool block's Workspace anchor (path-scoped tools)
+		this.peerToolsTemplate = peerToolsTemplate || null; // () => the USER-EDITABLE peer tool prompt (server.mjs resolves env/file; mtime-hot-reloaded)
 		this.peerLimits = { ...PEER_LIMITS, ...(peerLimits || {}) };
 		// the arena bridge (optional, injected): `{ available(), chat() }` — see lib/arena-stream.mjs
 		this.arena = arena || null;
@@ -281,7 +283,18 @@ export class AgentHub {
 			// tools. Objects ({name, description}) so the section renders the previous bullet format.
 			const sessionTools = this.getTools(sessionId, { role, kind: isPeer ? "peer" : "user", depth: isPeer ? 1 : 0, parentSession });
 			const basePrompt = this.getSystemPrompt(sessionTools.map((t) => ({ name: t.name, description: t.description })));
-			const systemPrompt = isPeer ? composeRolePrompt(role, { parentPrompt: basePrompt }) : basePrompt;
+			// (2026-12-2x) replace-mode peers used to lose the parent prompt WHOLESALE — including the
+			// <tools> inventory — so a peer never learned which tools it had and could not use them.
+			// composeRolePrompt now appends the MINIMAL tool block (exact names, ≤12-word purposes,
+			// workspace root) from the ACTUAL narrowed set, in both modes.
+			const systemPrompt = isPeer
+				? composeRolePrompt(role, {
+						parentPrompt: basePrompt,
+						tools: sessionTools,
+						cwd: this.workspaceDir,
+						template: this.peerToolsTemplate ? this.peerToolsTemplate() : null,
+					})
+				: basePrompt;
 			const agent = new Agent({
 				streamFn: effectiveStreamFn, // pi-ai 1.4.0 requires it; arena passes its own
 				initialState: {
