@@ -271,7 +271,14 @@ export class AgentHub {
 			const rememberStreamFn = effectiveStreamFn;
 			// a PEER starts from its role's system prompt and its role's tool set — the two things that
 			// make it a peer rather than a second chat
-			const level = clampThinkingLevelForModel(model, thinkingLevel || role?.thinking || "high");
+			const requestedLevel = thinkingLevel || role?.thinking || "high";
+			const level = clampThinkingLevelForModel(model, requestedLevel);
+			// (2026-12-2x) a models.json thinkingLevelMap can HIDE the requested level — a silent
+			// downgrade to a lower/off level reads exactly like "thinking stopped unexpectedly".
+			// Surface it; the map is data-driven (provider rules), not our choice.
+			if (level !== requestedLevel) {
+				console.log(`[hub] ${sessionId.slice(0, 8)}: thinking "${requestedLevel}" is not offered by ${model?.id || "the model"} — clamped to "${level}" (thinkingLevelMap)`);
+			}
 			const isPeer = !!role;
 			// the server resolves this (lib/system-prompt.mjs): a prompt FILE when one is
 			// configured, otherwise a built-in prompt composed in code — so this is never
@@ -1005,6 +1012,7 @@ export class AgentHub {
 			await this._withLlmSlot(() => entry.agent.prompt(content, images));
 			return { accepted: true, queued: false };
 		};
+		entry.stopToken = null; // (2026-12-2x) a NEW run invalidates any pending Stop escalation
 		const next = prev.then(run, run);
 		entry.promptLock = next.then(() => undefined, () => undefined);
 		return next;
@@ -1256,6 +1264,7 @@ export class AgentHub {
 			await this._withLlmSlot(() => entry.agent.prompt(text, images.length ? images : undefined));
 			return { ok: true, mode: "resend", dropped };
 		};
+		entry.stopToken = null; // (2026-12-2x) a NEW run invalidates any pending Stop escalation
 		const prev = entry.promptLock || Promise.resolve();
 		const next = prev.then(run, run);
 		entry.promptLock = next.then(() => undefined, () => undefined);
@@ -1271,6 +1280,12 @@ export class AgentHub {
 		setTimeout(() => this._aborting.delete(sessionId), 7000).unref?.();
 		const entry = this.sessions.get(sessionId);
 		if (!entry) return;
+		// (2026-12-2x) scope the stop-escalation to THIS run: the settle poller and the 6s backstop
+		// keyed on the session alone, so a NEW run started within the grace window was settled
+		// mid-thinking or FORCE-KILLED ("the model's thinking stopped unexpectedly"). Any new
+		// prompt/retry nulls stopToken — stale timers become no-ops; a wedged run (nothing new
+		// started) is still escalated exactly as designed.
+		const stopToken = (entry.stopToken = {});
 		this._cancelAutoRetry(entry); // an explicit Stop cancels any pending auto-retry
 		entry.retryAttempts = 0;
 		entry.retryNote = null;
@@ -1297,16 +1312,18 @@ export class AgentHub {
 		// last-resort for the library bug).
 		// a tunable grace (PI_WEB_KILL_GRACE_MS) so tests can drive the whole escalation quickly
 		const grace = Math.max(20, Number(this.killGraceMs ?? process.env.PI_WEB_KILL_GRACE_MS) || 6000);
+		const t0 = Date.now();
 		const trySettle = (delay) => setTimeout(() => {
 			const e = this.sessions.get(sessionId);
-			if (!e || e.runtime?.status === "idle") return;
+			if (!e || e.stopToken !== stopToken || e.runtime?.status === "idle") return;
 			if (!e.agent.state.isStreaming) this._settleRuntime(sessionId, e);
-			else trySettle(Math.round(grace * 0.4)); // one retry inside the grace window
+			else if (Date.now() - t0 < grace) trySettle(Math.round(grace * 0.4)); // the comment said "one retry" but this recursed UNBOUNDED — now bounded by the grace window
 		}, Math.round(grace * 0.25)).unref?.();
 		trySettle(Math.round(grace * 0.25));
 		setTimeout(() => {
 			const e = this.sessions.get(sessionId);
-			if (e && e.runtime?.status !== "idle") this._forceKill(sessionId, `still streaming ${(grace / 1000).toFixed(1)}s after Kill`);
+			if (!e || e.stopToken !== stopToken) return; // a new run started — never kill it for the old Stop
+			if (e.runtime?.status !== "idle") this._forceKill(sessionId, `still streaming ${(grace / 1000).toFixed(1)}s after Kill`);
 		}, grace).unref?.();
 	}
 
@@ -2015,8 +2032,12 @@ export class AgentHub {
 	getRuntime(sessionId) {
 		const entry = this.sessions.get(sessionId);
 		if (!entry) return null;
-		if (entry.runtime?.status === "running" && !entry.agent.state.isStreaming
+		if (entry.runtime?.status === "running" && !entry.agent.state.isStreaming && !entry.promptLock
 			&& Date.now() - (entry.lastEventAt || entry.runtime.startedAt || 0) > 15_000) {
+			// (neon fix-diff review 2026-12-2x) promptLock is held for the WHOLE run (queued or
+			// executing) — a live multi-turn run sitting in a LONG tool call must never be force-idled
+			// here (that was the "thinking stopped unexpectedly" symptom). Only true zombies — nothing
+			// holds the lock — are settled. The post-Stop wedged run is handled by the abort backstop.
 			// staleness floor (grok Q1 2026-10-23): pi's isStreaming legitimately dips
 			// false between the LLM calls of a MULTI-TURN run while runtime correctly
 			// stays "running" (agent_end only fires at run end) — without the floor a

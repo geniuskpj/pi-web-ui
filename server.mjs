@@ -2427,6 +2427,14 @@ const agentHub = new AgentHub({
 	modelsStore: piModelsStore,
 	peerToolsTemplate,
 	getAuth: () => providerKeyMap(),
+	// PEER RUN BUDGETS (user 2026-12-2x: "thinking stopped unexpectedly" — the caps that KILL a
+	// running subagent are now tunable without a code edit; defaults stay the plan's numbers):
+	//   PI_WEB_PEER_MAX_TURNS / PI_WEB_PEER_MAX_TOKENS / PI_WEB_PEER_WALLCLOCK_MS
+	peerLimits: {
+		...(Number(process.env.PI_WEB_PEER_MAX_TURNS) ? { maxChildTurns: Number(process.env.PI_WEB_PEER_MAX_TURNS) } : {}),
+		...(Number(process.env.PI_WEB_PEER_MAX_TOKENS) ? { maxChildTokens: Number(process.env.PI_WEB_PEER_MAX_TOKENS) } : {}),
+		...(Number(process.env.PI_WEB_PEER_WALLCLOCK_MS) ? { maxWallClockMs: Number(process.env.PI_WEB_PEER_WALLCLOCK_MS) } : {}),
+	},
 	// global in-flight LLM cap (default 2, PI_WEB_LLM_CONCURRENCY=0 disables): the shared
 	// NVIDIA catalog drops requests at admission with 503 "queue max_wait_ms limit reached"
 	// when too many sessions/retries are in flight at once — see lib/retry-policy.mjs
