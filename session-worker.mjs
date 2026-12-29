@@ -9,7 +9,7 @@ const SESSIONS_DIR = workerData.sessionsDir;
 fs.mkdirSync(SESSIONS_DIR, { recursive: true });
 // boot hygiene: stale .tmp leftovers from crashed writes must never be read as
 // sessions (loadFromDisk filters by extension, but they'd still accumulate)
-try { for (const f of fs.readdirSync(SESSIONS_DIR)) if (f.endsWith(".tmp")) fs.unlinkSync(path.join(SESSIONS_DIR, f)); } catch { /* ignore */ }
+try { for (const f of fs.readdirSync(SESSIONS_DIR)) if (f.endsWith(".tmp")) { try { fs.unlinkSync(path.join(SESSIONS_DIR, f)); } catch { /* raced or locked — swept again next boot */ } } } catch { /* ignore */ }
 
 import { SESSION_ID_RE } from "./session-id.mjs";
 import { makeVersionsStore } from "./lib/versions-sidecar.mjs";
@@ -22,9 +22,13 @@ const versionsFile = (id) => path.join(SESSIONS_DIR, `${id}.versions.jsonl`);
 
 const cache = new Map(); // id -> { metadata, messages }
 let loaded = false;
+let loadPromise = null; // (neon review) ONE shared initial load — concurrent first ops must not race the scan
 
-async function loadFromDisk() {
-	if (loaded) return;
+function validSessionMeta(metadata) {
+	return !!metadata && typeof metadata === "object" && !Array.isArray(metadata) && typeof metadata.id === "string";
+}
+
+async function _loadFromDisk() {
 	let files = [];
 	try {
 		// .versions.jsonl sidecars are NOT sessions — never load them into the cache
@@ -35,17 +39,30 @@ async function loadFromDisk() {
 			const raw = await fsp.readFile(path.join(SESSIONS_DIR, f), "utf8");
 			const nl = raw.indexOf("\n");
 			const metadata = JSON.parse(nl === -1 ? raw : raw.slice(0, nl));
+			// (neon review) the FILENAME is the write-time identity; a line-1 id that disagrees would
+			// re-key the session after a restart (cache.get(sid) misses, listSessions lies, and a put
+			// for the stem could clobber the id named in metadata). Skip mismatches — every op is
+			// gated on SESSION_ID_RE, so this can only come from hand-edited files.
+			const stem = f.replace(/\.(jsonl|json)$/, "");
+			if (!validSessionMeta(metadata) || metadata.id !== stem) continue;
 			const messages = nl === -1 ? [] : raw.slice(nl + 1).split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 			cache.set(metadata.id, { metadata, messages });
 		} catch { /* skip corrupt */ }
 	}
 	loaded = true;
 }
+function loadFromDisk() {
+	if (loaded) return Promise.resolve();
+	if (!loadPromise) loadPromise = _loadFromDisk().catch((err) => console.error("[session-worker] initial load failed:", err?.message || err)).finally(() => { loadPromise = null; loaded = true; });
+	return loadPromise;
+}
 
 function listSessions() {
 	const out = [];
 	for (const j of cache.values()) out.push(j.metadata);
-	out.sort((a, b) => new Date(b.lastModified) - new Date(a.lastModified));
+	// NaN-safe (neon review): missing/invalid lastModified must not poison the comparator
+	const ts = (m) => { const t = Date.parse(m?.lastModified); return Number.isFinite(t) ? t : -1; };
+	out.sort((a, b) => ts(b) - ts(a));
 	return out;
 }
 
@@ -55,31 +72,46 @@ function listSessions() {
 // it away, the other's rename → ENOENT, observed 2026-10-21) and concurrent
 // writes could corrupt each other. Serialize per id + unique tmp names.
 const putChains = new Map();
-async function putOne(id, jsonl) {
+// (neon review) ONE shared per-id queue for put AND delete AND versions-append: delOne used to
+// bypass the chain (putChains.delete + unlink), so an in-flight _putOne's rename landed AFTER the
+// unlink and RESURRECTED the deleted session (same for a versions append racing the sidecar
+// unlink). Self-pruning like lib/versions-sidecar.mjs — drop the entry only while the chain is
+// still ours, or the map grows for the process lifetime.
+function enqueue(id, fn) {
 	const prev = putChains.get(id) || Promise.resolve();
-	const run = prev.then(() => _putOne(id, jsonl));
-	putChains.set(id, run.then(() => undefined, () => undefined));
+	const run = prev.then(fn);
+	const tail = run.then(() => undefined, () => undefined);
+	putChains.set(id, tail);
+	void tail.then(() => { if (putChains.get(id) === tail) putChains.delete(id); });
 	return run;
 }
+const putOne = (id, jsonl) => enqueue(id, () => _putOne(id, jsonl));
+const delOne = (id) => enqueue(id, () => _delOne(id));
+const versionsAppendChained = (id, record) => enqueue(id, () => versionsAppend(id, record));
 
 async function _putOne(id, jsonl) {
 	const lines = jsonl.split("\n").filter(Boolean);
 	const metadata = JSON.parse(lines[0]);
+	// (neon review) the payload's line-1 id MUST match the op id: a mismatch keys the cache under
+	// `sid` but lists/restores as metadata.id — and after a worker restart loadFromDisk re-keys by
+	// metadata.id, silently MOVING the session (or clobbering another one).
+	if (!validSessionMeta(metadata) || metadata.id !== id) throw new Error(`put rejected: metadata.id (${String(metadata?.id).slice(0, 24)}) does not match the session id`);
 	const messages = lines.slice(1).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-	cache.set(id, { metadata, messages });
 	const tmp = `${sessionFile(id)}.${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`;
 	try {
-		await fsp.writeFile(tmp, jsonl, "utf8");
+		const fh = await fsp.open(tmp, "w");
+		try { await fh.writeFile(jsonl, "utf8"); await fh.sync(); } finally { await fh.close(); }
 		await fsp.rename(tmp, sessionFile(id));
 	} catch (err) {
 		try { await fsp.unlink(tmp); } catch { /* already gone */ }
 		throw err;
 	}
+	// cache only after the disk write committed — a failed write must not leave memory ahead of disk
+	cache.set(id, { metadata, messages });
 }
 
-async function delOne(id) {
+async function _delOne(id) {
 	cache.delete(id);
-	putChains.delete(id);
 	try { await fsp.unlink(sessionFile(id)); } catch { /* gone */ }
 	try { await fsp.unlink(versionsFile(id)); } catch { /* gone */ }
 }
@@ -120,13 +152,16 @@ parentPort.on("message", async (msg) => {
 			const entry = cache.get(sid);
 			result = entry ? { metadata: entry.metadata, messageCount: (entry.messages || []).length, firstIsSummary: !!(entry.messages || [])[0]?.isCompactionSummary } : null;
 		} else if (op === "put" && SESSION_ID_RE.test(sid) && payload.jsonl) {
+			await loadFromDisk(); // (neon review) the initial scan must not resurrect a just-deleted session
 			await putOne(sid, payload.jsonl);
 			result = true;
 		} else if (op === "delete" && SESSION_ID_RE.test(sid)) {
+			await loadFromDisk();
 			await delOne(sid);
 			result = true;
 		} else if (op === "versions-append" && SESSION_ID_RE.test(sid)) {
-			result = await versionsAppend(sid, payload.record || {});
+			await loadFromDisk();
+			result = await versionsAppendChained(sid, payload.record || {});
 		} else if (op === "versions-list" && SESSION_ID_RE.test(sid)) {
 			result = await versionsList(sid);
 		} else if (op === "versions-get" && SESSION_ID_RE.test(sid)) {
