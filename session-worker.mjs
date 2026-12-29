@@ -53,7 +53,11 @@ async function _loadFromDisk() {
 }
 function loadFromDisk() {
 	if (loaded) return Promise.resolve();
-	if (!loadPromise) loadPromise = _loadFromDisk().catch((err) => console.error("[session-worker] initial load failed:", err?.message || err)).finally(() => { loadPromise = null; loaded = true; });
+	// (neon fix-diff review) loaded=true moves into the SUCCESS path: a FAILED scan leaves loaded
+	// false so the next op retries it — locking in an empty cache after one bad scan would hide
+	// every session until a restart. The rejection is logged and swallowed for the awaiting op
+	// (it proceeds with whatever cache exists), same availability as before the fix.
+	if (!loadPromise) loadPromise = _loadFromDisk().then(() => { loaded = true; }, (err) => console.error("[session-worker] initial load failed — the next op retries the scan:", err?.message || err)).finally(() => { loadPromise = null; });
 	return loadPromise;
 }
 
@@ -136,6 +140,7 @@ parentPort.on("message", async (msg) => {
 			result = listSessions();
 		} else if (op === "get" && SESSION_ID_RE.test(sid)) {
 			await loadFromDisk();
+			await putChains.get(sid); // (neon fix-diff review) read-your-writes: cache.set now lands AFTER the rename, so a read during an in-flight put must wait for it
 			const entry = cache.get(sid);
 			if (entry) {
 				const lines = [JSON.stringify(entry.metadata)];
@@ -149,6 +154,7 @@ parentPort.on("message", async (msg) => {
 			// non-regression guards for client session pushes: messageCount (stale
 			// shrink guard) + firstIsSummary (compacted-mirror guard)
 			await loadFromDisk();
+			await putChains.get(sid); // (neon fix-diff review) the put-guards need the COMMITTED count, not the pre-put one
 			const entry = cache.get(sid);
 			result = entry ? { metadata: entry.metadata, messageCount: (entry.messages || []).length, firstIsSummary: !!(entry.messages || [])[0]?.isCompactionSummary } : null;
 		} else if (op === "put" && SESSION_ID_RE.test(sid) && payload.jsonl) {
@@ -163,8 +169,10 @@ parentPort.on("message", async (msg) => {
 			await loadFromDisk();
 			result = await versionsAppendChained(sid, payload.record || {});
 		} else if (op === "versions-list" && SESSION_ID_RE.test(sid)) {
+			await putChains.get(sid); // (neon fix-diff review) a queued append is only visible through the shared chain
 			result = await versionsList(sid);
 		} else if (op === "versions-get" && SESSION_ID_RE.test(sid)) {
+			await putChains.get(sid);
 			result = await versionsGet(sid, payload.vid);
 		} else {
 			throw new Error("bad op: " + op);

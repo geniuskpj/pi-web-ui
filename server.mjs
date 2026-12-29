@@ -2412,11 +2412,16 @@ function peerToolsTemplateInfo() {
 		if (!text.trim()) return { source: "file-empty", file, text: null };
 		peerToolsTemplateCache = { key, text };
 		return { source: "file", file, text };
-	} catch { return { source: "builtin", file, text: null }; } // no file → the built-in default template
+	} catch (err) { return { source: "builtin", file, text: null, error: err?.code || String(err?.message || err) }; } // no file → built-in; a REAL read failure is surfaced, not masked
 }
 function peerToolsTemplate() {
 	return peerToolsTemplateInfo().text;
 }
+// (neon review) reset paths must not swallow EACCES/EBUSY — a locked file (Windows) would report
+// "reset ok" while the stale template stays active. Only a genuinely absent file is success.
+const unlinkIfExists = (file) => {
+	try { fs.unlinkSync(file); } catch (err) { if (err?.code !== "ENOENT") throw err; }
+};
 
 const agentHub = new AgentHub({
 	modelsStore: piModelsStore,
@@ -3154,7 +3159,7 @@ app.post("/api/agent/session/:id/media", async (c) => {
 		const stored = agentHub.putMedia(buf, mimeType, { persist });
 		if (!stored) return c.json({ error: "empty body" }, 400);
 		return c.json({ hash: stored.hash, mimeType, bytes: stored.bytes, persisted: stored.persisted });
-	} catch (err) { return c.json({ error: err.message }, 500); }
+	} catch (err) { return c.json({ error: err.message }, err.status || 500); } // (neon fix-diff review) the store attaches 415/400/413 — surface them
 });
 
 app.get("/api/agent/session/:id", async (c) => {
@@ -3391,12 +3396,13 @@ app.get("/api/pi/peer-prompt", (c) => {
 	if (!preview) {
 		return c.json({ error: `unknown role "${name}"`, available: peerIntegration.catalog().map((r) => r.name) }, 404);
 	}
-	const info = peerToolsTemplateInfo();
 	if (c.req.query("format") === "text") return c.text(preview.prompt, 200, { "Cache-Control": "no-cache" });
+	const info = peerToolsTemplateInfo(); // after the text branch — format=text never pays the stat
 	return c.json({
 		...preview,
 		templateSource: info.source,
 		templateFile: info.file,
+		templateError: info.error || undefined,
 		currentTemplate: info.text || DEFAULT_PEER_TOOLS_TEMPLATE,
 		appendPrependsParentPrompt: preview.mode === "append" || undefined,
 	}, 200, { "Cache-Control": "no-cache" });
@@ -3406,7 +3412,11 @@ app.post("/api/pi/peer-prompt", async (c) => {
 		return c.json({ error: "PI_WEB_PEER_TOOLS_PROMPT (literal env) is set — it shadows the file, so a file write would be silently unread; unset the env var first" }, 409);
 	}
 	const file = process.env.PI_WEB_PEER_TOOLS_PROMPT_FILE || path.join(AGENT_DIR, "PEER_TOOLS_PROMPT.md");
-	const ct = String(c.req.header("content-type") || "");
+	// (neon review) reject oversized bodies BEFORE buffering them (Content-Length is advisory but
+	// present for every normal client; chunked bodies still hit the post-read check below)
+	const declaredLen = Number(c.req.header("content-length") || 0);
+	if (declaredLen > 65536 + 64) return c.json({ error: "prompt must be a string of ≤65536 chars" }, 413);
+	const ct = String(c.req.header("content-type") || "").toLowerCase();
 	let prompt = null;
 	if (ct.includes("application/json")) {
 		const body = await c.req.json().catch(() => null);
@@ -3416,30 +3426,32 @@ app.post("/api/pi/peer-prompt", async (c) => {
 		prompt = await c.req.text();
 	}
 	if (typeof prompt !== "string" || prompt.length > 65536) return c.json({ error: "prompt must be a string of ≤65536 chars" }, 400);
-	if (!prompt.trim()) {
-		// empty body = RESET: remove the file so the built-in template applies again
-		try { fs.unlinkSync(file); } catch { /* already gone */ }
-		peerToolsTemplateCache = { key: null, text: null };
-		return c.json({ ok: true, reset: true, file });
-	}
+	// (neon review-adjacent) an ACCIDENTAL empty body must not silently delete the user's template —
+	// reset is an explicit DELETE
+	if (!prompt.trim()) return c.json({ error: "an empty prompt would reset the template — use DELETE /api/pi/peer-prompt to reset explicitly" }, 400);
+	const normalized = prompt.replace(/\r\n/g, "\n");
 	const tmp = `${file}.${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`;
 	try {
 		fs.mkdirSync(path.dirname(file), { recursive: true });
-		fs.writeFileSync(tmp, prompt.replace(/\r\n/g, "\n"));
+		fs.writeFileSync(tmp, normalized);
 		fs.renameSync(tmp, file);
 	} catch (err) {
 		try { fs.unlinkSync(tmp); } catch { /* gone */ }
 		return c.json({ error: `write failed: ${err?.message || err}` }, 500);
 	}
 	peerToolsTemplateCache = { key: null, text: null }; // force a fresh read on the next render
-	return c.json({ ok: true, file, bytes: Buffer.byteLength(prompt), note: "peers spawned from now on use this template — GET ?format=text to verify the render" });
+	return c.json({ ok: true, file, bytes: Buffer.byteLength(normalized), note: "peers spawned from now on use this template — GET ?format=text to verify the render" });
 });
 app.delete("/api/pi/peer-prompt", async (c) => {
 	if (String(process.env.PI_WEB_PEER_TOOLS_PROMPT || "").trim()) {
 		return c.json({ error: "PI_WEB_PEER_TOOLS_PROMPT (literal env) is set — unset it to fall back to the built-in" }, 409);
 	}
 	const file = process.env.PI_WEB_PEER_TOOLS_PROMPT_FILE || path.join(AGENT_DIR, "PEER_TOOLS_PROMPT.md");
-	try { fs.unlinkSync(file); } catch { /* already gone */ }
+	try {
+		unlinkIfExists(file);
+	} catch (err) {
+		return c.json({ error: `reset failed (the old template is still active): ${err?.message || err}` }, 500);
+	}
 	peerToolsTemplateCache = { key: null, text: null };
 	return c.json({ ok: true, reset: true, file });
 });
