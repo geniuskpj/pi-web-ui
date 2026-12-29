@@ -3134,6 +3134,9 @@ app.get("/api/agent/session/:id/media/:hash", (c) => {
 		"Content-Type": entry.mimeType || "application/octet-stream",
 		"Content-Length": String(entry.bytes.length),
 		"Cache-Control": "private, max-age=31536000, immutable",
+		// (neon review) the store never trusts a declared mime (SVG lands as octet-stream) — nosniff
+		// makes that a forced download, closing the same-origin rendered-document XSS route
+		"X-Content-Type-Options": "nosniff",
 	});
 });
 
