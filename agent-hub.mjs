@@ -627,6 +627,24 @@ export class AgentHub {
 	 * one with an identical fresh Agent instead of muting it — streamFn, api key, system prompt and tools
 	 * are wired in exactly one place.
 	 */
+	/** PEER PROMPT PREVIEW (user request 2026-12-2x: inspect the EXACT system prompt a subagent
+	 *  starts with — the appended whole-tool list included — BEFORE spending a spawn). Rendered
+	 *  through the SAME getRoles + narrowed getTools + user template path getSession uses, so what
+	 *  is previewed is what the child gets. Read-only: no session created, no Agent constructed.
+	 *  Returns { role, mode, tools: [names], prompt } or null for an unknown role. In `append` mode
+	 *  the parent system prompt is prepended at runtime — the preview shows the role + tool part. */
+	peerPromptPreview(roleName) {
+		const role = this.getRoles(roleName);
+		if (!role) return null;
+		const tools = this.getTools("peer-prompt-preview", { kind: "peer", role, depth: 1, parentSession: null });
+		const prompt = composeRolePrompt(role, {
+			tools,
+			cwd: this.workspaceDir,
+			template: this.peerToolsTemplate ? this.peerToolsTemplate() : null,
+		});
+		return { role: role.name, mode: role.systemPromptMode, tools: tools.map((t) => t.name), prompt };
+	}
+
 	_makeAgent({ model, thinkingLevel = "high", systemPrompt, tools, messages, streamFn = null }) {
 		const agent = new Agent({
 			// the backend travels with the session (review 2026-10-31): rebuilding a peer must not silently

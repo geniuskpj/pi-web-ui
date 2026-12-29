@@ -3369,6 +3369,21 @@ app.get("/api/peer/roles", (c) => {
 	try { return c.json({ roles: peerIntegration.catalog(), dirs: peerIntegration.dirs(), enabled: peerIntegration.enabled }); }
 	catch (err) { return c.json({ error: err.message }, 500); }
 });
+// PEER PROMPT PREVIEW (user request 2026-12-2x: "I hope to append for test" — inspect the EXACT
+// system prompt a subagent starts with, the appended whole-tool list included, BEFORE spending a
+// spawn). Same resolvePeerRole + narrowed getTools + user template path the hub's getSession uses.
+//   /api/pi/peer-prompt?role=reviewer           → JSON { role, mode, tools[], prompt }
+//   /api/pi/peer-prompt?role=reviewer&format=text → text/plain of the prompt only — pair it with
+//   the PEER_TOOLS_PROMPT.md mtime hot-reload for an edit → refetch → compare loop.
+app.get("/api/pi/peer-prompt", (c) => {
+	const name = String(c.req.query("role") || "reviewer");
+	const preview = agentHub.peerPromptPreview(name);
+	if (!preview) {
+		return c.json({ error: `unknown role "${name}"`, available: peerIntegration.catalog().map((r) => r.name) }, 404);
+	}
+	if (c.req.query("format") === "text") return c.text(preview.prompt, 200, { "Cache-Control": "no-cache" });
+	return c.json({ ...preview, appendPrependsParentPrompt: preview.mode === "append" || undefined }, 200, { "Cache-Control": "no-cache" });
+});
 app.post("/api/sessions", async (c) => {
 	const sessionId = crypto.randomUUID();
 	return c.json({ sessionId });
