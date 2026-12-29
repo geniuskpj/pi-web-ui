@@ -63,6 +63,7 @@ import { isMediaHash } from "./lib/data-reduction.mjs";
 // PEERS / subagents (plan-subagents.md): roles from .pi/agents/*.md, a per-session tool list, and the
 // bound `subagent` tool. The heavy lifting lives in peer-tools.mjs so it is testable without a server.
 import { createPeerIntegration } from "./peer-tools.mjs";
+import { DEFAULT_PEER_TOOLS_TEMPLATE } from "./lib/peer-roles.mjs";
 // arena as a peer BACKEND (same peer path, different streamFn): the bridge is optional and lazy
 import { createArenaBridge } from "./lib/arena-stream.mjs";
 import { purgeMediaOlderThan } from "./lib/media-egress.mjs";
@@ -1563,7 +1564,7 @@ fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
 const WORKSPACE_REAL = fs.realpathSync(WORKSPACE_DIR);
 // the system prompt files are browsable in the file viewer (user request:
 // "we can see it by file viewer") — ONLY these, nothing else under .pi
-const PROMPT_VIEW_FILES = new Set(["web_system.md", "system.md", "append_system.md"]);
+const PROMPT_VIEW_FILES = new Set(["web_system.md", "system.md", "append_system.md", "peer_tools_prompt.md"]);
 const isPromptViewPath = (p, forListing = false) => {
 	try {
 		const rel = path.relative(WORKSPACE_REAL, fs.realpathSync(p)).toLowerCase();
@@ -2398,19 +2399,23 @@ function socketId(ws) {
 // when the template omits it), {{count}}. The file is re-read when mtime/size changes: edits apply
 // WITHOUT a restart. An empty file means "use the built-in".
 let peerToolsTemplateCache = { key: null, text: null };
-function peerToolsTemplate() {
+/** Where the effective template comes from: "env-literal" | "file" | "file-empty" | "builtin". */
+function peerToolsTemplateInfo() {
 	const literal = process.env.PI_WEB_PEER_TOOLS_PROMPT;
-	if (literal && literal.trim()) return literal.replace(/\\n/g, "\n");
+	if (literal && literal.trim()) return { source: "env-literal", file: null, text: literal.replace(/\\n/g, "\n") };
 	const file = process.env.PI_WEB_PEER_TOOLS_PROMPT_FILE || path.join(AGENT_DIR, "PEER_TOOLS_PROMPT.md");
 	try {
 		const st = fs.statSync(file);
 		const key = `${st.mtimeMs}-${st.size}`;
-		if (peerToolsTemplateCache.key === key) return peerToolsTemplateCache.text;
+		if (peerToolsTemplateCache.key === key) return { source: "file", file, text: peerToolsTemplateCache.text };
 		const text = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
-		if (!text.trim()) return null;
+		if (!text.trim()) return { source: "file-empty", file, text: null };
 		peerToolsTemplateCache = { key, text };
-		return text;
-	} catch { return null; } // no file → the built-in default template
+		return { source: "file", file, text };
+	} catch { return { source: "builtin", file, text: null }; } // no file → the built-in default template
+}
+function peerToolsTemplate() {
+	return peerToolsTemplateInfo().text;
 }
 
 const agentHub = new AgentHub({
@@ -3369,20 +3374,74 @@ app.get("/api/peer/roles", (c) => {
 	try { return c.json({ roles: peerIntegration.catalog(), dirs: peerIntegration.dirs(), enabled: peerIntegration.enabled }); }
 	catch (err) { return c.json({ error: err.message }, 500); }
 });
-// PEER PROMPT PREVIEW (user request 2026-12-2x: "I hope to append for test" — inspect the EXACT
-// system prompt a subagent starts with, the appended whole-tool list included, BEFORE spending a
-// spawn). Same resolvePeerRole + narrowed getTools + user template path the hub's getSession uses.
-//   /api/pi/peer-prompt?role=reviewer           → JSON { role, mode, tools[], prompt }
-//   /api/pi/peer-prompt?role=reviewer&format=text → text/plain of the prompt only — pair it with
-//   the PEER_TOOLS_PROMPT.md mtime hot-reload for an edit → refetch → compare loop.
+// PEER PROMPT PREVIEW + SET (user request 2026-12-2x: "I hope to append for test" → then "get api
+// is for checking prompt not setting — how can i set prompt with it?").
+//   GET  /api/pi/peer-prompt?role=reviewer            → the EXACT prompt a peer starts with + the
+//                                                       current template + its source (env/file/builtin)
+//   GET  /api/pi/peer-prompt?role=r&format=text       → text/plain of the prompt only
+//   POST /api/pi/peer-prompt                          → SET: body {"prompt": "..."} or raw text/plain;
+//                                                       multiline welcome; written to the template file
+//                                                       the resolver reads (hot-reloaded, no restart)
+//   DELETE /api/pi/peer-prompt                        → reset (remove the file → the built-in template)
+// A set/refuse asymmetry is deliberate: when PI_WEB_PEER_TOOLS_PROMPT (literal env) shadows the
+// file, writing one would be silently unread — refuse with 409 instead.
 app.get("/api/pi/peer-prompt", (c) => {
 	const name = String(c.req.query("role") || "reviewer");
 	const preview = agentHub.peerPromptPreview(name);
 	if (!preview) {
 		return c.json({ error: `unknown role "${name}"`, available: peerIntegration.catalog().map((r) => r.name) }, 404);
 	}
+	const info = peerToolsTemplateInfo();
 	if (c.req.query("format") === "text") return c.text(preview.prompt, 200, { "Cache-Control": "no-cache" });
-	return c.json({ ...preview, appendPrependsParentPrompt: preview.mode === "append" || undefined }, 200, { "Cache-Control": "no-cache" });
+	return c.json({
+		...preview,
+		templateSource: info.source,
+		templateFile: info.file,
+		currentTemplate: info.text || DEFAULT_PEER_TOOLS_TEMPLATE,
+		appendPrependsParentPrompt: preview.mode === "append" || undefined,
+	}, 200, { "Cache-Control": "no-cache" });
+});
+app.post("/api/pi/peer-prompt", async (c) => {
+	if (String(process.env.PI_WEB_PEER_TOOLS_PROMPT || "").trim()) {
+		return c.json({ error: "PI_WEB_PEER_TOOLS_PROMPT (literal env) is set — it shadows the file, so a file write would be silently unread; unset the env var first" }, 409);
+	}
+	const file = process.env.PI_WEB_PEER_TOOLS_PROMPT_FILE || path.join(AGENT_DIR, "PEER_TOOLS_PROMPT.md");
+	const ct = String(c.req.header("content-type") || "");
+	let prompt = null;
+	if (ct.includes("application/json")) {
+		const body = await c.req.json().catch(() => null);
+		if (!body || typeof body.prompt !== "string") return c.json({ error: 'body must be {"prompt": "..."} or raw text/plain' }, 400);
+		prompt = body.prompt;
+	} else {
+		prompt = await c.req.text();
+	}
+	if (typeof prompt !== "string" || prompt.length > 65536) return c.json({ error: "prompt must be a string of ≤65536 chars" }, 400);
+	if (!prompt.trim()) {
+		// empty body = RESET: remove the file so the built-in template applies again
+		try { fs.unlinkSync(file); } catch { /* already gone */ }
+		peerToolsTemplateCache = { key: null, text: null };
+		return c.json({ ok: true, reset: true, file });
+	}
+	const tmp = `${file}.${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`;
+	try {
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.writeFileSync(tmp, prompt.replace(/\r\n/g, "\n"));
+		fs.renameSync(tmp, file);
+	} catch (err) {
+		try { fs.unlinkSync(tmp); } catch { /* gone */ }
+		return c.json({ error: `write failed: ${err?.message || err}` }, 500);
+	}
+	peerToolsTemplateCache = { key: null, text: null }; // force a fresh read on the next render
+	return c.json({ ok: true, file, bytes: Buffer.byteLength(prompt), note: "peers spawned from now on use this template — GET ?format=text to verify the render" });
+});
+app.delete("/api/pi/peer-prompt", async (c) => {
+	if (String(process.env.PI_WEB_PEER_TOOLS_PROMPT || "").trim()) {
+		return c.json({ error: "PI_WEB_PEER_TOOLS_PROMPT (literal env) is set — unset it to fall back to the built-in" }, 409);
+	}
+	const file = process.env.PI_WEB_PEER_TOOLS_PROMPT_FILE || path.join(AGENT_DIR, "PEER_TOOLS_PROMPT.md");
+	try { fs.unlinkSync(file); } catch { /* already gone */ }
+	peerToolsTemplateCache = { key: null, text: null };
+	return c.json({ ok: true, reset: true, file });
 });
 app.post("/api/sessions", async (c) => {
 	const sessionId = crypto.randomUUID();
