@@ -60,7 +60,13 @@ class SessionSync {
 	private pushDirty = new Set<string>();
 	private waiters = new Map<string, (msg: AnyRecord) => void>();
 	private pendingPushes = new Set<string>(); // pushes queued while the socket is down (bugs.md #19)
+	private pendingDeletes = new Set<string>(); // (C-01) deletes queued while the socket is down
 	private merging = false;
+	// (C-05) last-seen seq per session — outlives the active runtime record
+	private runtimeSeq = new Map<string, number>();
+	// (C-04) the latest metadata snapshot held while the throttle window is open
+	private pendingMetaMerge: AnyRecord | null = null;
+	private metaMergeTimer: any = null;
 	private lastMetaMerge = 0;
 
 	connect() {
@@ -91,10 +97,12 @@ class SessionSync {
 	}
 	private applyRuntime(rt: AnyRecord) {
 		if (!rt?.sessionId) return;
-		const cur = this.runtimeMap.get(rt.sessionId);
-		// stale-frame guard: seq must MOVE FORWARD (covers REST-vs-WS boot interleave
-		// and reconnect reordering)
-		if (cur && typeof rt.seq === "number" && typeof cur.seq === "number" && rt.seq <= cur.seq) return;
+		// (astra storage review C-05): the stale guard read the seq off the ACTIVE record —
+		// idle DELETES that record, so an old running frame arriving after an idle re-created
+		// a phantom "running" state. The watermark now survives the delete.
+		const lastSeq = this.runtimeSeq.get(rt.sessionId);
+		if (typeof rt.seq === "number" && lastSeq !== undefined && rt.seq <= lastSeq) return;
+		if (typeof rt.seq === "number") this.runtimeSeq.set(rt.sessionId, rt.seq);
 		if (!rt.status || rt.status === "idle") this.runtimeMap.delete(rt.sessionId);
 		else this.runtimeMap.set(rt.sessionId, rt as RuntimeRecord);
 		for (const cb of [...this.runtimeListeners]) {
@@ -122,7 +130,16 @@ class SessionSync {
 					this.send({ type: "list" });
 					// flush puts queued while the socket was down (saves made during
 					// reconnect windows used to be silently dropped — bugs.md #19)
-					for (const id of this.pendingPushes) this.push(id);
+					// (C-01) deletes flush FIRST, and a tombstoned id never re-pushes its body
+					// (the server would resurrect a session the user deleted offline)
+					for (const id of this.pendingDeletes) {
+						this.pendingDeletes.delete(id);
+						if (!this.send({ type: "delete", id })) { this.pendingDeletes.add(id); break; }
+					}
+					for (const id of this.pendingPushes) {
+						if (this.pendingDeletes.has(id)) continue;
+						this.push(id);
+					}
 					this.pendingPushes.clear();
 				}
 			}, Math.random() * 400);
@@ -131,7 +148,8 @@ class SessionSync {
 			if (gen !== this.generation) return;
 			if (typeof e.data === "string" && e.data.length > 50 * 1024 * 1024) return; // absurd size guard
 			try {
-				this.handle(JSON.parse(e.data));
+				// (C-07) handle() is async — its rejections escaped the sync try/catch
+				this.handle(JSON.parse(e.data)).catch((err) => console.warn("[sync] message handling failed:", err));
 			} catch (err) {
 				console.warn("[sync] bad message:", err);
 			}
@@ -158,8 +176,9 @@ class SessionSync {
 		this.retryTimer = setTimeout(() => this.dial(), delay);
 	}
 
-	private send(msg: AnyRecord) {
-		if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+	private send(msg: AnyRecord): boolean {
+		if (this.ws?.readyState === WebSocket.OPEN) { this.ws.send(JSON.stringify(msg)); return true; }
+		return false;
 	}
 
 	/** Mirror a locally-saved session to the server. Coalesces rapid saves. */
@@ -189,7 +208,10 @@ class SessionSync {
 		const data = await storage.sessions.get(id);
 		const metadata = await storage.sessions.getMetadata(id);
 		if (!data || !metadata) return;
-		this.send({ type: "put", id, data, metadata });
+		// (astra storage review C-01): push() checked OPEN before these two awaits — a socket
+		// that closed since used to swallow the send silently (dropped from pushInflight, never
+		// in pendingPushes). Re-queue for the reconnect flush instead.
+		if (!this.send({ type: "put", id, data, metadata })) this.pendingPushes.add(id);
 	}
 
 	/** Fetch a full session from the server mirror (explicit, on open). */
@@ -217,7 +239,9 @@ class SessionSync {
 	/** Mirror a deletion to the server + tombstone locally (survives pulls). */
 	async delete(id: string) {
 		await this.tombstone(id);
-		this.send({ type: "delete", id });
+		// (C-01) a delete with the socket down must reach the server after reconnect —
+		// otherwise this device hides the session while every other device keeps it
+		if (!this.send({ type: "delete", id })) this.pendingDeletes.add(id);
 	}
 
 	private async tombstone(id: string) {
@@ -269,14 +293,40 @@ class SessionSync {
 				next.set(m.id, { ...m.runtime, sessionId: m.id });
 			}
 			this.runtimeMap = next;
+			// (C-05) the snapshot is server truth: re-seed watermarks from it and forget ids
+			// it no longer lists (an old delta for a gone session must not resurrect anything)
+			const fresh = new Set(next.keys());
+			for (const [sid, rec] of this.runtimeSeq) if (!fresh.has(sid)) this.runtimeSeq.delete(sid);
+			for (const [sid, rec] of next) if (typeof rec.seq === "number") this.runtimeSeq.set(sid, rec.seq);
 			for (const cb of [...this.runtimeListeners]) {
 				try { cb(); } catch { /* listener error */ }
 			}
 		}
 
+		// (C-04) merge is extracted; the throttle above routes to it (directly or trailing)
+		await this.mergeMeta(msg);
+	}
+	/** (C-04) extracted so the trailing throttle timer can merge the LATEST snapshot. */
+	private async mergeMeta(msg: AnyRecord) {
 		// throttle AND coalesce (no overlapping merge passes)
 		const now = Date.now();
-		if (now - this.lastMetaMerge < META_MERGE_MIN_INTERVAL || this.merging) return;
+		if (now - this.lastMetaMerge < META_MERGE_MIN_INTERVAL || this.merging) {
+			// (astra storage review C-04): a plain throttle DROPPED every snapshot inside the
+			// window — if no later frame arrived, the newest metadata never landed. Keep the
+			// latest and merge it when the window opens.
+			this.pendingMetaMerge = msg;
+			if (!this.metaMergeTimer) {
+				const wait = Math.max(0, META_MERGE_MIN_INTERVAL - (now - this.lastMetaMerge));
+				this.metaMergeTimer = setTimeout(() => {
+					this.metaMergeTimer = null;
+					const pending = this.pendingMetaMerge;
+					this.pendingMetaMerge = null;
+					if (pending) void this.mergeMeta(pending);
+				}, wait);
+				(this.metaMergeTimer as any).unref?.();
+			}
+			return;
+		}
 		this.lastMetaMerge = now;
 		this.merging = true;
 		try {
@@ -298,6 +348,7 @@ class SessionSync {
 			this.merging = false;
 		}
 	}
+
 }
 
 export const sessionSync = new SessionSync();
