@@ -158,10 +158,16 @@ export function createPeerIntegration({ hub, usableTools, piDir, workspaceDir, e
 				}
 				if (action === "stop" || action === "steer" || action === "extend" || action === "retry") {
 					const text = String(params?.text || "").slice(0, MAX_STEER_CHARS);
+					// (astra peer-surface review, P1): `all` previously mapped EVERY action to stop-all — a
+					// confused {action:"steer", all:true} STOPPED the whole peer tree instead of steering.
+					// `all` is a stop-only modifier; other actions name a peer explicitly.
+					if (params?.all && action !== "stop") {
+						return asText(`"all" only applies to action "stop" — ${action} needs a peerId (see status)`);
+					}
 					// the control path needs the SAME guarantee as `run` (deepseek review P1): an exception
 					// here used to escape execute() and leave the parent's tool call with no result at all
 					try {
-						const r = await hubRef().controlPeer(parentSessionId, String(params?.peerId || ""), params?.all ? "stop-all" : action, { text, reason: "the parent agent stopped it" });
+						const r = await hubRef().controlPeer(parentSessionId, String(params?.peerId || ""), action === "stop" && params?.all ? "stop-all" : action, { text, reason: "the parent agent stopped it" });
 						const okText = params?.all ? `stopped ${r.stopped ?? 0} peer(s)` : action === "extend" ? `extended ${params?.peerId} by +10m (new deadline ${r.deadlineAt ? new Date(r.deadlineAt).toLocaleTimeString() : "?"})` : `${action === "steer" ? "steered" : action === "retry" ? "retrying" : "stopping"} ${params?.peerId}`;
 						return asText(r.ok ? okText : `could not ${action}: ${r.reason}`);
 					} catch (err) {
