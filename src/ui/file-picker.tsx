@@ -155,6 +155,11 @@ export function FilePickerDialog({
 	const previewCache = useRef(new Map<string, Preview>());
 	const loadGen = useRef(0);
 	const selectGen = useRef(0);
+	// (astra chat3/file-picker review B-02, P0): attach work is ASYNC (fetchPreview per file) but the
+	// dialog component survives close (`if (!open) return null` only hides it) — a batch attach kept
+	// running after close/dir-change and called onPick for a DEAD dialog, so files from the previous
+	// message landed in the NEXT one. Every open→close cycle and every directory load invalidates it.
+	const openGen = useRef(0);
 	const inputRef = useRef<HTMLInputElement>(null);
 	// content search (server-side rg) + the line the preview must jump to
 	const [sq, setSq] = useState("");
@@ -180,6 +185,7 @@ export function FilePickerDialog({
 
 	const load = async (target?: string | null, opts?: { fallbackRoot?: boolean }): Promise<Entry[]> => {
 		const gen = ++loadGen.current;
+		openGen.current += 1; // (B-02) a directory change invalidates any in-flight attach batch too
 		setLoading(true);
 		setError("");
 		setFilter(""); // a stale filter makes folders look empty after nav (grok p8)
@@ -227,6 +233,7 @@ export function FilePickerDialog({
 
 	useEffect(() => {
 		if (!open) {
+			openGen.current += 1; // invalidate any in-flight attach batch (B-02)
 			setAttached(new Set());
 			previewCache.current.clear();
 			searchAbort.current?.abort();
@@ -386,7 +393,9 @@ export function FilePickerDialog({
 	 *  so `path + "/" + sel.name` is not always the file's path). */
 	const attachSel = async () => {
 		if (!sel || !selPath) return;
+		const myGen = openGen.current;
 		const p = await fetchPreview(selPath);
+		if (openGen.current !== myGen) return; // closed mid-attach (B-02)
 		if (!p) return;
 		if (p.kind === "text" && (p.size || 0) > MAX_TEXT) {
 			setError(`text file too large to inline (>512KB): ${sel.name}`);
@@ -399,18 +408,21 @@ export function FilePickerDialog({
 	/** Multi-select batch attach (user request): sequential fetch+attach per file. */
 	const attachChecked = async () => {
 		if (!checked.size) return;
+		const myGen = openGen.current; // (B-02)
 		setBusy(`attaching ${checked.size}…`);
 		const list = entries.filter((e) => checked.has(path ? path + "/" + e.name : e.name));
 		let ok = 0;
 		for (const e of list) {
 			const key = path ? path + "/" + e.name : e.name;
 			const p = await fetchPreview(key);
+			if (openGen.current !== myGen) return; // dialog closed (or reopened) mid-batch — stop, touch nothing
 			if (!p) continue;
 			if (p.kind === "text" && (p.size || 0) > MAX_TEXT) continue;
 			onPick({ path: key, name: e.name, kind: p.kind, content: p.content, base64: p.base64, mimeType: p.mimeType, size: p.size });
 			setAttached((prev) => new Set(prev).add(key));
 			ok++;
 		}
+		if (openGen.current !== myGen) return; // closed during the last await — leave the new dialog's state alone
 		setChecked(new Set());
 		setBusy("");
 		if (ok) setError("");
