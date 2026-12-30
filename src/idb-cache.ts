@@ -128,13 +128,17 @@ function withTimeout<T>(op: (db: IDBDatabase) => Promise<T>): Promise<T | null> 
 			}
 		};
 		req.onsuccess = () => resolve(req.result);
-		req.onerror = () => reject(req.error);
-		req.onblocked = () => reject(new Error("idb blocked by another tab"));
+		// (astra storage review A-06): a FAILED or BLOCKED open used to stay cached forever —
+		// every later op hit the same rejected promise and the breaker never really retried
+		req.onerror = () => { dbPromise = null; reject(req.error); };
+		req.onblocked = () => { dbPromise = null; reject(new Error("idb blocked by another tab")); };
 	});
 	let timedOut = false;
 	const slow = new Promise<null>((resolve) => setTimeout(() => { timedOut = true; resolve(null); }, OP_TIMEOUT_MS));
 	return Promise.race([
-		dbPromise.then((db) => op(db)).catch(() => null),
+		// (astra storage review A-04): a THROWN op (open failure, txn abort, quota) is a FAILURE —
+		// .catch(() => null) made the breaker count only timeouts, so a broken DB retried forever
+		dbPromise.then((db) => op(db)).catch(() => MISS),
 		slow,
 	]).then((r) => {
 		// ONLY a timeout (or thrown op) counts as failure — a successful op may
@@ -147,7 +151,7 @@ function withTimeout<T>(op: (db: IDBDatabase) => Promise<T>): Promise<T | null> 
 		}
 		failureStreak = 0;
 		degradedUntil = 0; // success closes the breaker early
-		return r;
+		return r as T | null; // MISS was handled above — narrow the sentinel away
 	});
 }
 
@@ -234,10 +238,20 @@ export function pickSweepCandidates(
  *  per-message seq, so the checkable facts are: every line is JSON and the line
  *  count matches the claimed window exactly. */
 export function verifyChunkText(text: string, fromSeq: number, toSeq: number): { ok: boolean; lines: number; reason?: string } {
+	// (astra storage review A-02): reject degenerate windows before they can "verify"
+	if (!Number.isSafeInteger(fromSeq) || !Number.isSafeInteger(toSeq) || fromSeq < 0 || toSeq < fromSeq) { // (I4) an empty [n,n) window is legal
+	    return { ok: false, lines: 0, reason: `bad window [${fromSeq},${toSeq})` };
+	}
 	const lines = text.split("\n").filter(Boolean);
 	if (lines.length !== toSeq - fromSeq) return { ok: false, lines: lines.length, reason: `line count ${lines.length} != window ${toSeq - fromSeq}` };
 	for (let i = 0; i < lines.length; i++) {
-		try { JSON.parse(lines[i]); } catch { return { ok: false, lines: lines.length, reason: `line ${i} is not JSON` }; }
+	    try {
+	        // (A-02) "null"/"false"/"0" parse as JSON but the reader's .filter(Boolean) then
+	        // drops them — verify must reject what a read cannot return, or a chunk passes
+	        // verification yet yields 0 messages
+	        const parsed = JSON.parse(lines[i]);
+	        if (!parsed || typeof parsed !== "object") return { ok: false, lines: lines.length, reason: `line ${i} is not a message object` };
+	    } catch { return { ok: false, lines: lines.length, reason: `line ${i} is not JSON` }; }
 	}
 	return { ok: true, lines: lines.length };
 }
@@ -272,6 +286,9 @@ export async function cachedRanges(sessionId: string, expectRewriteSeq?: number)
  *  records (no merging — a merged meta range would read only its first blob).
  *  expectRewriteSeq: generation mismatch (compaction/edits) → invalidate + []. */
 export async function getCachedChunks(sessionId: string, from: number, to: number, expectRewriteSeq?: number): Promise<Array<{ fromSeq: number; toSeq: number; messages: any[] }>> {
+	// (astra storage review A-09): an empty window [5,5) must return [] — the old flow fell
+	// through the range filter and could hand back the WHOLE chunk for a zero-width read
+	if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from >= to) return [];
 	const result = await withTimeout(async (db) => {
 		const meta = await coverageFor(sessionId, expectRewriteSeq);
 		if (!meta) return []; // unknown generation ⇒ miss; stale content can never satisfy a read
@@ -283,7 +300,10 @@ export async function getCachedChunks(sessionId: string, from: number, to: numbe
 			if (r.toSeq <= from || r.fromSeq >= to) continue;
 			// MEMORY TIER first (shader-cache): skip gunzip entirely on re-reads
 			const hit = memTier.get(memKey(sessionId, gen, r.fromSeq));
-			if (hit) { hit.at = Date.now(); out.push({ fromSeq: r.fromSeq, toSeq: r.toSeq, messages: hit.messages }); continue; }
+			// (A-01b) a hit must COVER the metadata range: count == window. A stale entry from a
+			// shorter rewrite of the same key fails this and falls through to the fresh blob.
+			if (hit && hit.messages.length === r.toSeq - r.fromSeq) { hit.at = Date.now(); out.push({ fromSeq: r.fromSeq, toSeq: r.toSeq, messages: hit.messages }); continue; }
+			if (hit) memTier.delete(memKey(sessionId, gen, r.fromSeq)); // stale tier entry — evict
 			const rec = await txReq(db, [CHUNK_STORE], "readonly", (tx) => tx.objectStore(CHUNK_STORE).get(chunkKey(sessionId, gen, r.fromSeq)) as IDBRequest<IdbChunk>);
 			if (!rec || rec.toSeq !== r.toSeq) return []; // ghost range (blob gone) → fetch instead
 			const text = await gunzip(rec.blob);
@@ -314,6 +334,11 @@ export async function putChunk(sessionId: string, fromSeq: number, toSeq: number
 	const known = currentGen.get(sessionId);
 	if (known !== undefined && rewriteSeq < known) return;
 	rememberGen(sessionId, rewriteSeq);
+	// (astra storage review A-01, P0): the memory tier keys on [session,gen,fromSeq] with no
+	// toSeq — the live tail REWRITES the same key with a longer chunk, so the old entry would
+	// keep answering reads for the new range (5 msgs labeled [0,8)). Drop it; the next read
+	// re-gzips the fresh blob and memPuts the current messages.
+	memTier.delete(memKey(sessionId, rewriteSeq, fromSeq));
 	const genAtCall = clearGen.get(sessionId) || 0; // clear-vs-inflight guard
 	const run = () => withTimeout(async (db) => {
 		if ((clearGen.get(sessionId) || 0) !== genAtCall) return true; // cleared mid-flight — drop silently
@@ -326,7 +351,9 @@ export async function putChunk(sessionId: string, fromSeq: number, toSeq: number
 				metaReq.onsuccess = () => {
 					const prev = (metaReq.result as IdbMeta | undefined) ?? { sessionId, rewriteSeq, messageCount, ranges: [], totalBytes: 0, updatedAt: now };
 					const { ranges, replaced } = mergeRanges(prev.ranges || [], { fromSeq, toSeq, bytes: gzipBlob.size });
-					let totalBytes = gzipBlob.size;
+					// (astra storage review A-03): mergeRanges ALREADY includes the new chunk — starting
+					// from gzipBlob.size double-counted every freshly written chunk (bad stats + early eviction)
+					let totalBytes = 0;
 					for (const r of ranges) totalBytes += r.bytes || 0;
 					// replaced ranges lose their chunk records in THIS txn (never a half-state)
 					for (const r of replaced) tx.objectStore(CHUNK_STORE).delete(chunkKey(sessionId, rewriteSeq, r.fromSeq));
