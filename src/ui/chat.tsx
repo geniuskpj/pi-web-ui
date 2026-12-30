@@ -248,7 +248,7 @@ function UserBubble({ message, onOpenFile, index, canMutate, onEditMessage, edit
 							aria-label="Edit message"
 							onInput={(e: any) => { setDraft(e.currentTarget.value); autoGrow(e.currentTarget); }}
 							onKeyDown={(e: any) => {
-								if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); onSaveEdit?.(index!, draft); }
+								if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); onSaveEdit?.(index!, draft); } // index is render-derived (seq-anchored)
 								else if (e.key === "Escape") { e.preventDefault(); cancel(); }
 							}}
 						/>
@@ -1080,19 +1080,36 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 	// ✎ = INLINE edit of the bubble — PURELY LOCAL (no server call, no version,
 	// no refresh). The version delta is captured only when a DIFFERENT text is
 	// saved ("save & resend"), server-side via edit-commit.
-	const [editingIdx, setEditingIdx] = useState<number | null>(null);
+	// EDIT TARGET (astra chat review F01, P0): anchored by ABSOLUTE seq, not the array index — a
+	// backfill prepend (⤒ expand, attach) shifts every index while the editor is open, and an
+	// index anchor would save the edit into a DIFFERENT user turn (same role ⇒ passes the guard).
+	// The index is re-derived every render from the CURRENT window start.
+	const [editingSeq, setEditingSeq] = useState<number | null>(null);
 	const editSidRef = useRef<string | null>((agent as any).currentSessionId ?? null);
+	// (astra chat review F02, P0): ownership token for composer attachment work — ChatView is
+	// NOT remounted on a session switch (no key in main.tsx), so a swapped agent prop must
+	// clear the chips AND the in-flight accounting, or the old session's image lands in the
+	// new composer and send() attaches it to the WRONG transcript.
+	const attachOwnerRef = useRef<any>(null);
 	useEffect(() => {
 		const sid = (agent as any).currentSessionId ?? null;
-		if (editSidRef.current !== sid) { editSidRef.current = sid; setEditingIdx(null); } // session switch cancels a pending inline edit
+		if (editSidRef.current !== sid) { editSidRef.current = sid; setEditingSeq(null); } // session switch cancels a pending inline edit
+		if (attachOwnerRef.current !== agent) {
+			attachOwnerRef.current = agent;
+			pendingAttach.current = 0;
+			setImages([]);
+			setTextFiles([]);
+		}
 	});
 	const saveEdit = async (i: number, text: string) => {
+	 // i arrives from the RENDER (which re-derives the index from editingSeq below) — never
+	 // trust a stale index captured when the editor opened (F01: prepends shift the array)
 	 const msgs = agent.state.messages as any[];
 	 const m = msgs[i];
 	 const orig = typeof m?.content === "string" ? m.content : (m?.content || []).filter((c: any) => c.type === "text").map((c: any) => c.text).join("\n");
-	 if (!m || m.role !== "user") { setEditingIdx(null); return; }
-	 if (text.trim() === String(orig).trim()) { setEditingIdx(null); return; } // unchanged → no version (user design)
-	 setEditingIdx(null); // close the editor IMMEDIATELY — the reply must never
+	 if (!m || m.role !== "user") { setEditingSeq(null); return; }
+	 if (text.trim() === String(orig).trim()) { setEditingSeq(null); return; } // unchanged → no version (user design)
+	 setEditingSeq(null); // close the editor IMMEDIATELY — the reply must never
 	 // gate the UI (hub.prompt resolves at run end; the old await left the editor
 	 // open + the region dimmed while the response streamed invisibly)
 	 try {
@@ -1145,6 +1162,11 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 		// a paste encodes + uploads asynchronously: count it as in flight so a fast Send can WAIT for it
 		// instead of silently dropping the photo, and so the cap counts it (grok review 2026-10-28)
 		pendingAttach.current += 1;
+		// (F02) the chip must land in the session the attach STARTED in: encode → upload → base64
+		// are three awaits — a switch in between would file the chip (and its send attachment)
+		// into the NEXT session's composer. The session-switch effect clears pendingAttach, so a
+		// stale finally must not pull it negative either.
+		const ownerAtStart = attachOwnerRef.current;
 		try {
 			let blob: Blob | null = src.blob ?? (src.base64 ? base64ToBlob(src.base64, mimeType) : null);
 			let noteText: string | null = null;
@@ -1163,6 +1185,7 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 			}
 			const data = blob ? await blobToBase64(blob) : (src.base64 || "");
 			if (!data && !hash) { note("could not read that image"); return; }
+			if (attachOwnerRef.current !== ownerAtStart) return; // switched sessions mid-attach — the chip belongs to the old one
 			let full = false;
 			setImages((prev) => {
 				if (prev.length + pendingAttach.current > MAX_IMAGE_ATTACH) { full = true; return prev; }
@@ -1173,7 +1196,7 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 		} catch (err: any) {
 			note(`could not attach that image (${err?.message || "unknown"})`);
 		} finally {
-			pendingAttach.current -= 1;
+			pendingAttach.current = Math.max(0, pendingAttach.current - 1); // clamp: the switch effect may already have zeroed it
 		}
 	};
 
@@ -1388,6 +1411,10 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 	// derived PER RENDER from the gate seq (see the gate comment above) — the seq
 	// survives every prefix fill, the index never did
 	const filledSeq = Number((state as any).sparse?.filledFrom ?? (state as any).sparse?.fromSeq) || 0;
+	// (F01) the edit target re-derives its index from the CURRENT window start every render —
+	// a prepend while the editor is open shifts the row, and this keeps the divider/dim/editing
+	// markers AND the eventual save on the right message (an index captured at open would not)
+	const editingIdx = editingSeq == null ? null : editingSeq - filledSeq;
 	filledSeqRef.current = filledSeq;
 	messagesRef.current = state.messages;
 	// resolveGateSeq re-anchors the fallback an empty-window attach had to use (see
@@ -1746,10 +1773,10 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 						justUpdated={compactDone && i === summaryIdx}
 						dimmed={editingIdx !== null && i > editingIdx}
 						canMutate={!state.isStreaming && (agent as any).serverSide === true}
-						onEditMessage={(idx: number) => setEditingIdx(idx)}
+						onEditMessage={(idx: number) => setEditingSeq(filledSeq + idx)}
 						editing={editingIdx === i}
 						onSaveEdit={saveEdit}
-						onCancelEdit={() => setEditingIdx(null)}
+						onCancelEdit={() => setEditingSeq(null)}
 						onRetry={retry}
 						onRetryNow={retry}
 						onCancelRetry={onCancelRetry}
