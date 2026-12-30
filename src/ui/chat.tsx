@@ -2042,6 +2042,11 @@ export function Editor({
 			return "";
 		}
 	});
+	// (astra chat3 review A-01): send() may await up to 15s on pendingAttach — the render
+	// closure's `value` goes stale the moment the user keeps typing. Mirror it for
+	// read-at-use time, like textFilesRef.
+	const valueRef = useRef(value);
+	valueRef.current = value;
 	const [streaming, setStreaming] = useState(agent.state.isStreaming);
 	// STOPPING = a Stop was sent and the SERVER has not confirmed yet (user report 2026-10-31: the client
 	// used to fake the end locally, so the button turned into Send while generation continued and there was
@@ -2235,7 +2240,6 @@ export function Editor({
 			onNote("still stopping — send again in a moment (the run has not confirmed yet)");
 			return;
 		}
-		const text = value.trim();
 		// a paste/upload may still be in flight: wait for it (bounded), then read the CURRENT images — a
 		// fast Send used to fire before setImages landed and silently drop the photo (grok review 2026-10-28)
 		const waited = Date.now();
@@ -2246,8 +2250,13 @@ export function Editor({
 			onNote("an attachment is still uploading — try again in a moment");
 			return;
 		}
+		// (A-01) SNAPSHOT AT USE TIME: the wait above can span seconds of typing/attaching — read
+		// the CURRENT text and text files, not the render closure's, or setValue("") below wipes
+		// what the user typed during the wait and the new file chips are consumed but never sent.
+		const text = (valueRef.current || "").trim();
+		const filesNow = textFilesRef.current;
 		const attached = getImages();
-		const hasAttachments = textFiles.length > 0 || attached.length > 0;
+		const hasAttachments = filesNow.length > 0 || attached.length > 0;
 		// server-side agent: a send DURING a run becomes a steering message (held
 		// until the current thinking/toolcall completes) — allowed. The local
 		// in-browser loop throws on concurrent prompts, so it still blocks.
@@ -2286,7 +2295,7 @@ export function Editor({
 			// inline text attachments as fenced blocks (fence length > any inner backtick run) +
 			// send images via the images param. The shared serializer pins the EXISTING wire format;
 			// UserBubble parses the same blocks for its collapsed display.
-			const fullText = inlineTextAttachments(text, textFiles);
+			const fullText = inlineTextAttachments(text, filesNow);
 			// a hash is enough: the server owns the bytes (it hydrates them for the model), so the frame stays
 			// kilobytes instead of megabytes. `data` is the fallback when the upload did not go through.
 			// `hash`/`bytes` are WIRE fields (pi-agent-core's ImageContent has no hash) — the hub replaces them
@@ -2296,9 +2305,21 @@ export function Editor({
 				: { type: "image", mimeType: im.mimeType, data: im.data }));
 			// empty text + images → a single space: Anthropic rejects empty text blocks
 			const outText = fullText || (imgs.length ? " " : "");
-			const restoreRaw = value; // untrimmed pre-send value
-			const restoreFiles = textFiles;
+			const restoreRaw = valueRef.current; // untrimmed pre-send value (read at use time, A-01)
+			const restoreFiles = filesNow;
 			const restoreImages = attached;
+			// (A-02) RESTORE GATE: a failed send's draft belongs to THAT send — if the user has
+			// already typed new text or attached new files while the hub was deciding, restoring
+			// would clobber the new draft (or mix message A's file into message B). The text
+			// half of the old guard kept new typing but still replaced the chips wholesale.
+			const restoreFailedSend = () => {
+				if (valueRef.current.trim() || textFilesRef.current.length || getImages().length) {
+					onNote("send failed — the composer changed since, so the failed draft was kept aside (text is still below)");
+					return;
+				}
+				setValue(restoreRaw);
+				onRestoreAttachments(restoreFiles, restoreImages);
+			};
 			onClearAttachments();
 			// steering path awaits the hub's accept/reject: a rejected steer (depth 1
 			// lost a race with another device, hub timeout) must NOT destroy the text
@@ -2315,16 +2336,14 @@ export function Editor({
 					if (res && res.accepted === false && !res.timedOut && !res.lost) {
 						console.warn("[chat] send rejected:", res.reason);
 						onNote(res.reason || "not accepted");
-						setValue((cur) => (cur.trim() ? cur : restoreRaw)); // don't clobber live typing
-						onRestoreAttachments(restoreFiles, restoreImages);
+						restoreFailedSend(); // (A-02) gated — never clobber a composer the user already changed
 					} else if (res && (res.timedOut || res.lost)) {
 						console.warn("[chat] send reply unresolved:", res.reason);
 					}
 				})
 				.catch((err: any) => {
 					console.error("[chat] send failed:", err);
-					setValue((cur) => (cur.trim() ? cur : restoreRaw)); // don't clobber live typing
-					onRestoreAttachments(restoreFiles, restoreImages); // attachments too (grok p7)
+					restoreFailedSend(); // (A-02) gated (was: unconditional chip clobber, grok p7)
 				});
 			// grok P2 review: hold the double-send guard until the run has ACTUALLY
 			// started (isStreaming flips asynchronously) — a fast Enter/Enter would
@@ -2373,6 +2392,9 @@ export function Editor({
 
 	const onKeyDown = (e: KeyboardEvent) => {
 		if (e.key !== "Enter") return;
+		// (astra chat3 review A-03): key auto-repeat fires Enter at ~30Hz — a held key must
+		// not machine-gun send() (the attach-wait barrier made concurrent sends more likely)
+		if (e.repeat) return;
 		// IME-safe: never send while composing (checked FIRST — unchanged)
 		if (composing.current || (e as any).isComposing || e.keyCode === 229) return;
 		// Ctrl/Cmd+Enter always sends — universal override in every enterSends mode
