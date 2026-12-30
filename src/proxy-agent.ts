@@ -643,15 +643,20 @@ export class ProxyAgent {
 			if (policy !== "fast") return; // metered: expand stays manual (button)
 			// warm [0, filledFrom) into IDB — the render array is untouched
 			let guard = 40; // hard cap: 40 × 1MB
+			// (astra proxy-agent review P0-02C): the warm loop awaits fetch + IDB writes —
+			// pin the session for the WHOLE loop so a mid-warm switch cannot file this
+			// session's chunks under the next one (the sp check below aborts the render
+			// side; the cache side must agree with it).
+			const warmSession = this.sessionId;
 			while (guard-- > 0) {
 				const sp = (this.state as any).sparse;
 				if (!sp) return; // session switched / full state frame arrived
 				const filled = sp.filledFrom as number;
-				const covered = await cachedRanges(this.sessionId, sp.rewriteSeq);
+				const covered = await cachedRanges(warmSession, sp.rewriteSeq);
 				const holes = intervalDiff(0, filled, covered);
 				if (holes.length === 0) return; // fully warm
 				const h = holes[0]; // oldest hole first; server clamps to 1MB per response
-				const res = await fetch(`/api/agent/session/${encodeURIComponent(this.sessionId)}/range?fromSeq=${h.fromSeq}&toSeq=${h.toSeq}`, { signal: AbortSignal.timeout(15000) });
+				const res = await fetch(`/api/agent/session/${encodeURIComponent(warmSession)}/range?fromSeq=${h.fromSeq}&toSeq=${h.toSeq}`, { signal: AbortSignal.timeout(15000) });
 				if (!res.ok && res.status !== 204) return;
 				const buf = await res.arrayBuffer();
 				const rs = Number(res.headers.get("x-range-from-seq") || h.fromSeq);
@@ -659,7 +664,7 @@ export class ProxyAgent {
 				const count = Number(res.headers.get("x-session-message-count") || 0);
 				const rsq = Number(res.headers.get("x-session-mutate-epoch") || 0);
 				if (re <= rs) return; // empty — nothing more to warm
-				try { await putChunk(this.sessionId, rs, re, rsq, count, new Blob([buf], { type: "application/gzip" })); } catch { return; }
+				try { await putChunk(warmSession, rs, re, rsq, count, new Blob([buf], { type: "application/gzip" })); } catch { return; }
 			}
 		} catch { /* best-effort — the tail is already rendered */ }
 		finally { this.backfillRunning = false; }
@@ -739,6 +744,12 @@ export class ProxyAgent {
 				// which desynced the array from its seq and made expandEarlier() report
 				// success forever while doing nothing (the dead ⤒ button, again).
 				if (re <= rs) return false;
+				// (astra proxy-agent review P0-01): the server keeps the HIGH end and trims the
+				// start (1MB clamp) — a response whose top falls SHORT of the requested top would
+				// leave a gap between the prepended messages and the dense window while
+				// filledFrom claims contiguity. Refuse it exactly like the cache path's "less
+				// never is" rule; the expand just misses and the user can retry.
+				if (re < requestedTo) { console.warn("[backfill] server returned a short top (", rs, "..", re, "<", requestedTo, ") — window refused"); return false; }
 				const text = await gunzip(new Blob([buf], { type: "application/gzip" }));
 				if (text == null) { console.warn("[backfill] gunzip failed"); return false; }
 				// VERIFY BEFORE STORE (review #5): live writes already pass verifyChunkText
@@ -749,8 +760,12 @@ export class ProxyAgent {
 				const verdict = verifyChunkText(text, rs, re);
 				if (!verdict.ok) { console.warn("[backfill] range body rejected —", verdict.reason); return false; }
 				msgs = text.split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-				// cache write-through: the SAME raw gzip bytes into IDB (decompress on read)
-				try { await putChunk(this.sessionId, rs, re, rsq, count, new Blob([buf], { type: "application/gzip" }), rwr); } catch { /* cache is best-effort */ }
+				// cache write-through: the SAME raw gzip bytes into IDB (decompress on read).
+				// (astra proxy-agent review P0-02B): key the chunk by the session the RESPONSE
+				// belongs to — this.sessionId may already point at the NEXT session after the
+				// awaits above, and a switch must never plant this session's bytes under it
+				// (same guard liveWrite already has). The splice below still drops on a switch.
+				try { await putChunk(sessionIdAtStart, rs, re, rsq, count, new Blob([buf], { type: "application/gzip" }), rwr); } catch { /* cache is best-effort */ }
 				from = rs; // SERVER-AUTHORITATIVE window (may be smaller than requested)
 				to = re;
 			}
