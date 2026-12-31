@@ -4,7 +4,6 @@ import { Agent, type AgentMessage, type AgentState } from "@earendil-works/pi-ag
 // pi-ai 1.4.0: getModel + the generic streamSimple moved to the compat subpath
 // (root only ships per-api modules now); TextContent still lives in root types
 import { getModel } from "@earendil-works/pi-ai/compat";
-import { streamSimple } from "@earendil-works/pi-ai/compat";
 import type { TextContent, UserMessage } from "@earendil-works/pi-ai";
 import { customConvertToLlm } from "./llm.js";
 import { makeId } from "./id.js";
@@ -262,9 +261,12 @@ const createAgent = async (initialState?: Partial<AgentState>) => {
 		? (Object.fromEntries(Object.entries(initialState).filter(([, v]) => v !== undefined)) as Partial<AgentState>)
 		: {};
 	agent = new Agent({
-		// pi-ai 1.4.0: streamFn is REQUIRED — start with the compat generic
-		// dispatcher; the proxy-aware streamFn below replaces it immediately
-		streamFn: streamSimple as any,
+		// pi-ai 1.4.0: streamFn is REQUIRED and constructor-bound — pass the
+		// proxy-aware dispatcher HERE (assigning agent.streamFn after construction
+		// writes a property pi never reads; it left the agent on raw streamSimple,
+		// which cannot carry thought_signature on Gemini tool turns).
+		streamFn: createProxyStreamFn() as any,
+		getApiKey: createApiKeyResolver(providerKeys) as any,
 		initialState: {
 			systemPrompt: piSystemPrompt || "You are a helpful AI assistant.",
 			model: bootModel,
@@ -278,11 +280,9 @@ const createAgent = async (initialState?: Partial<AgentState>) => {
 		convertToLlm: customConvertToLlm,
 	});
 
-	// P2 wiring: vendored proxy streamFn + key resolver (was ChatPanel's setAgent
-	// + build.mjs patches). Re-applied on EVERY createAgent — session switches
-	// construct a new Agent (grok P2 review: losing this goes direct/unkeyed).
-	agent.streamFn = createProxyStreamFn();
-	agent.getApiKey = createApiKeyResolver(providerKeys);
+	// P2 wiring: the proxy-aware streamFn + key resolver are constructor-bound
+	// above (see new Agent({...})); session switches construct a fresh Agent via
+	// this same path, so the wiring is re-applied every time.
 	agent.state.thinkingLevel = clampThinkingLevelForModel(agent.state.model, agent.state.thinkingLevel) as AgentState["thinkingLevel"];
 
 	agentUnsubscribe = agent.subscribe((event: any) => {

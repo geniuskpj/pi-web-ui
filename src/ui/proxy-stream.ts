@@ -21,6 +21,9 @@
 // api providers on import
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import type { Model } from "@earendil-works/pi-ai";
+// Google tool turns need native thought_signature round-tripping (see
+// lib/google-generative.mjs); the OpenAI-compatible path cannot carry it.
+import { streamGoogle } from "../../lib/google-generative.mjs";
 
 export function shouldUseProxyForProvider(provider: string | undefined, apiKey?: string): boolean {
 	switch ((provider || "").toLowerCase()) {
@@ -85,6 +88,10 @@ export function createProxyStreamFn(getProxyUrl?: () => string | undefined | Pro
 		const proxyUrl = (await getProxyUrl?.()) ?? getProxyUrlSync();
 		// clone-before-proxy — never mutate the catalog model (plan §2.1)
 		const target = proxyUrl ? applyProxyIfNeeded(model, options?.apiKey, proxyUrl) : model;
+		// Google tool turns round-trip through the native generateContent adapter
+		// (streamGoogle dispatches plain chat turns to streamSimple itself).
+		// shouldUseProxyForProvider("google") is false, so `target` is never proxied here.
+		if ((target as any)?.provider === "google") return streamGoogle(target as any, context, options);
 		return streamSimple(target, context, options);
 	};
 }

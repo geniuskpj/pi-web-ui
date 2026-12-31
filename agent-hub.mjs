@@ -32,6 +32,16 @@ import crypto from "node:crypto";
 const HOT_AGENT_CAP = 10;
 const IDLE_EVICT_MS = 30 * 60 * 1000;
 
+// Google tool turns need native thought_signature round-tripping (see
+// lib/google-generative.mjs); other providers keep the normal dispatcher.
+// Per-CALL dispatch (not frozen at Agent construction): setModel() swaps
+// entry.agent.state.model in place, so a session created before a switch to
+// Gemini would otherwise keep streamSimple and hit "Function call is missing
+// a thought_signature" 400s on tool turns. Agent passes the live state.model
+// into the streamFn on every call, so this tracks mid-session model switches.
+const routeStreamFn = (model, context, options) =>
+	(model?.provider === "google" ? streamGoogle : streamSimple)(model, context, options);
+
 function extractPreviewText(content, maxLen = 120) {
 	if (typeof content === "string") return content.trim().replace(/\s+/g, " ").slice(0, maxLen);
 	if (Array.isArray(content)) {
@@ -253,6 +263,10 @@ export class AgentHub {
 		}
 		for (const p of Object.values(this.modelsStore)) {
 			const m = (p.models || [])[0];
+			if (m && p.apiKey) return { ...m, provider: p.name || m.provider };
+		}
+		for (const p of Object.values(this.modelsStore)) {
+			const m = (p.models || [])[0];
 			if (m) return { ...m, provider: p.name || m.provider };
 		}
 		return undefined;
@@ -272,7 +286,7 @@ export class AgentHub {
 			if (!model) throw new Error("no models available");
 			// Google tool turns need native thought_signature round-tripping (see
 			// lib/google-generative.mjs); other providers keep the normal dispatcher.
-			const effectiveStreamFn = streamFn || (model.provider === "google" ? streamGoogle : streamSimple);
+			const effectiveStreamFn = streamFn || routeStreamFn;
 			// remembered so a force-kill rebuild keeps the same backend (arena peers are the case that matters)
 			const rememberStreamFn = effectiveStreamFn;
 			// a PEER starts from its role's system prompt and its role's tool set — the two things that
@@ -671,8 +685,10 @@ export class AgentHub {
 	_makeAgent({ model, thinkingLevel = "high", systemPrompt, tools, messages, streamFn = null }) {
 		const agent = new Agent({
 			// the backend travels with the session (review 2026-10-31): rebuilding a peer must not silently
-			// swap an arena bridge for the pi dispatcher
-			streamFn: streamFn || streamSimple,
+			// swap an arena bridge for the pi dispatcher. No explicit backend → per-call router
+			// (a force-kill rebuild of a session created before a model switch keeps round-tripping
+			// thought_signature once the model is Gemini).
+			streamFn: streamFn || routeStreamFn,
 			initialState: {
 				model,
 				thinkingLevel,
