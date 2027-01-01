@@ -331,9 +331,10 @@ export class AgentHub {
 						template: this.peerToolsTemplate ? this.peerToolsTemplate() : null,
 					})
 				: basePrompt;
+			const thinkingBudgets = this.getThinkingBudgets?.(); // (neon S4) evaluate ONCE — omit the key when null
 			const agent = new Agent({
 				streamFn: effectiveStreamFn, // pi-ai 1.4.0 requires it; arena passes its own
-				...(this.getThinkingBudgets ? { thinkingBudgets: this.getThinkingBudgets() } : {}),
+				...(thinkingBudgets ? { thinkingBudgets } : {}),
 				initialState: {
 					model,
 					thinkingLevel: level,
@@ -693,8 +694,9 @@ export class AgentHub {
 	}
 
 	_makeAgent({ model, thinkingLevel = "high", systemPrompt, tools, messages, streamFn = null }) {
+		const thinkingBudgets = this.getThinkingBudgets?.(); // (neon S4) omit the key when null
 		const agent = new Agent({
-			...(this.getThinkingBudgets ? { thinkingBudgets: this.getThinkingBudgets() } : {}),
+			...(thinkingBudgets ? { thinkingBudgets } : {}),
 			// the backend travels with the session (review 2026-10-31): rebuilding a peer must not silently
 			// swap an arena bridge for the pi dispatcher. No explicit backend → per-call router
 			// (a force-kill rebuild of a session created before a model switch keeps round-tripping
@@ -887,6 +889,15 @@ export class AgentHub {
 					this.emitSteering(sessionId);
 				} else if (event.type === "agent_end") {
 					if (entry.previewTimer) { clearTimeout(entry.previewTimer); entry.previewTimer = null; }
+					// (thinking-budget fix 2026-12-31) THE missing notice for "thinking stopped without any
+					// notice": a turn that ends with stopReason "length" means the response ceiling was hit
+					// MID-GENERATION — with no thinking budget the reasoning phase can consume ALL of
+					// max_tokens (it shares the ceiling with the answer), so the visible symptom is a turn
+					// that just stops. Surface it once per turn as a note, with the fix hint.
+					const lastAssistant = [...(entry.agent?.state?.messages || [])].reverse().find((m) => m?.role === "assistant");
+					if (lastAssistant?.stopReason === "length") {
+						try { this.broadcast(sessionId, { type: "note", note: "⚠ the model hit its max-tokens ceiling mid-generation (stopReason: length) — with no thinking budget the reasoning phase can consume the whole response. Set per-model samplingParamsByThinkingLevel (models.json) or global thinkingBudgets (settings.json)." }); } catch { /* no sockets */ }
+					}
 					// phantom-streaming guard (killstop test 2026-10-23): after ABORT pi's
 					// state.isStreaming stayed true indefinitely — any device attaching in
 					// that window saw a frozen "streaming" transcript that never updates

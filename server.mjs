@@ -2350,18 +2350,35 @@ function piDefaultModelId() {
  *  (pi-ai then falls back to its built-in DEFAULT_THINKING_BUDGETS). Per-model
  *  samplingParamsByThinkingLevel (models.json) still wins per level — this is the fallback. */
 function piThinkingBudgets() {
+	// (neon) KNOWN levels only + strict positive INTEGERS: Number(true)=1, Number([1024])=1024,
+	// Number("1.5")=1.5 — a boolean/array/float or an unknown key ("typo") must not sneak in
+	// and let a typo-laden env object SHADOW the whole settings.json budgets.
+	const KNOWN = new Set(["minimal","low","medium","high","xhigh","max"]);
 	const valid = (b) => {
 		if (!b || typeof b !== "object" || Array.isArray(b)) return null;
 		const out = {};
 		for (const [k, v] of Object.entries(b)) {
-			if (!Number.isFinite(Number(v)) || Number(v) <= 0) continue;
-			out[k] = Number(v);
+			if (!KNOWN.has(k) || typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0) {
+				if (v !== undefined) console.warn(`[hub] thinkingBudgets: ignoring level "${k}" (${JSON.stringify(v)}) — expected a positive integer`);
+				continue;
+			}
+			out[k] = v;
 		}
 		return Object.keys(out).length ? out : null;
 	};
-	const fromEnv = valid(safeJsonParse(process.env.PI_WEB_THINKING_BUDGETS));
-	if (fromEnv) return fromEnv;
-	return valid(readJsonSafe("settings.json")?.thinkingBudgets);
+	// (neon S4-3) per-level MERGE (env over file), not whole-object replacement — overriding one
+	// level in the env must not drop the file's other levels back to pi-ai defaults; malformed
+	// env JSON warns instead of failing silently.
+	const file = valid(readJsonSafe("settings.json")?.thinkingBudgets);
+	let env = null;
+	try {
+		env = valid(JSON.parse(process.env.PI_WEB_THINKING_BUDGETS || ""));
+	} catch {
+		if (process.env.PI_WEB_THINKING_BUDGETS) console.warn("[hub] PI_WEB_THINKING_BUDGETS is not valid JSON — settings.json thinkingBudgets still apply");
+	}
+	if (!env) return file;
+	if (!file) return env;
+	return { ...file, ...env };
 }
 
 /**
