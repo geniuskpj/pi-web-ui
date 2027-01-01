@@ -103,6 +103,27 @@ const compressPlugin = {
 const debug = process.argv.includes("--debug");
 const watch = process.argv.includes("--watch");
 
+// --- TYPE GATE (2026-12-31 incident) ------------------------------------------
+// esbuild strips types WITHOUT checking them: a commit that referenced
+// `textFilesRef` from the wrong component scope built "fine" and crashed the
+// bundle at runtime with ReferenceError — the server came up and send was
+// dead until the user bisected back by hand. tsc --noEmit catches exactly
+// this class (Cannot find name / TS2552) in seconds. CI already runs it
+// (npm run typecheck) — this makes the LOCAL `node build.mjs` path just as
+// strict. --debug/--watch skip it (fast inner loop); typecheck separately.
+if (!debug && !watch) {
+	const tscBin = path.join(HERE, "node_modules", "typescript", "bin", "tsc");
+	if (fs.existsSync(tscBin)) {
+		console.log("[build] typecheck (tsc --noEmit)...");
+		try {
+			execFileSync(process.execPath, [tscBin, "--noEmit"], { cwd: HERE, stdio: "inherit" });
+		} catch {
+			console.error("[build] TYPE CHECK FAILED — fix the errors above (or run with --debug to build anyway)");
+			process.exit(1);
+		}
+	}
+}
+
 // --- nvidia-only provider stubs (2026-10-23, CI fix) ---------------------------
 // pi-ai's dist imports every provider SDK eagerly, so the bundler needs SOMETHING at
 // those specifiers. package.json's `overrides` map them to stubs/empty — but npm 9/10
