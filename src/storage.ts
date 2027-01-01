@@ -89,7 +89,10 @@ export class ProviderKeysStore extends Store {
 		try {
 			localStorage.setItem(this.lsKey(provider), key);
 		} catch {
-			/* quota */
+			// (astra storage review B-02): the fast tier is a MIRROR — on quota failure a STALE
+			// mirror would shadow the fresh backend value forever (get() reads LS first). Drop
+			// the mirror entry so the next get() falls through to the authoritative backend.
+			try { localStorage.removeItem(this.lsKey(provider)); } catch { /* nothing more to do */ }
 		}
 	}
 	async delete(provider: string): Promise<void> {
@@ -97,7 +100,8 @@ export class ProviderKeysStore extends Store {
 		try {
 			localStorage.removeItem(this.lsKey(provider));
 		} catch {
-			/* noop */
+			// (B-02) mirror removal failure would leave has()/get() reporting a deleted key
+			console.warn("[storage] provider key mirror removal failed for", provider);
 		}
 	}
 	/** Union of localStorage fast tier + backend keys (de-duplicated). */
@@ -107,7 +111,8 @@ export class ProviderKeysStore extends Store {
 	}
 	async has(provider: string): Promise<boolean> {
 		try {
-			if (localStorage.getItem(this.lsKey(provider)) !== null) return true;
+			// (B-02) same truthiness as get(): an empty-string mirror is NOT a key
+			if (localStorage.getItem(this.lsKey(provider))) return true;
 		} catch {
 			/* localStorage unavailable */
 		}
