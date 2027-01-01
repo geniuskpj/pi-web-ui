@@ -230,7 +230,12 @@ export function SettingsDialog({
 				flash(`Removed in this browser, but the server kept the key (status ${r.status}) — try again when the server is up`);
 				return;
 			}
-		} catch { /* server offline — browser copy is gone either way */ }
+		} catch {
+			// (neon S4) offline: the SERVER still has the key — flashing "removed" reproduced the
+			// exact flip-flop the !r.ok branch fixed. Say so and skip the config refresh.
+			flash(`Removed in this browser only — server unreachable, so the key is still active there`);
+			return;
+		}
 		await fetchAndApplyConfig(); // picker refreshes: provider moves to "hidden (no key)"
 		flash(`Key for "${provider}" removed`);
 	};

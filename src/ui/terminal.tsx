@@ -473,13 +473,19 @@ export function TerminalPanel({
 				// socket is down (and until the next state frame after reconnect) the shell may have
 				// been TTL-swept or killed server-side. Demote to "starting" so queued commands
 				// wait for the fresh state instead of firing into a possibly-dead shell.
-				setShell((cur) => (cur && (cur.phase === "ready" || cur.phase === "starting") ? { ...cur, phase: "starting" } : cur));
+				// (neon S4) demote only from "ready" — "starting" already means unknown; re-cloning
+				// it would just re-render
+				setShell((cur) => (cur && cur.phase === "ready" ? { ...cur, phase: "starting" } : cur));
 				// (astra term review A4): 4000/4001 are PERMANENT rejections from the hub's upgrade
 				// gate (unguessable id required / too many sessions) — retrying cannot succeed and
 				// just churns. Show the reason and stop.
 				if (ev.code === 4000 || ev.code === 4001) {
+					// (neon S4) a PERMANENT close must not strand the panel on "starting" — no
+					// reconnect follows, so the shell state is an error, not a pending start
+					const msg = ev.code === 4001 ? "terminal: too many sessions on the server — close one and reopen" : "terminal: session id rejected";
+					setShell((cur) => (cur ? { ...cur, phase: "error", error: msg } : cur));
 					setWsStatus("closed");
-					setLoadError(ev.code === 4001 ? "terminal: too many sessions on the server — close one and reopen" : "terminal: session id rejected");
+					setLoadError(msg);
 					return;
 				}
 				if (attempts >= 6) {

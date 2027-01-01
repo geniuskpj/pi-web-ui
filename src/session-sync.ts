@@ -132,15 +132,22 @@ class SessionSync {
 					// reconnect windows used to be silently dropped — bugs.md #19)
 					// (C-01) deletes flush FIRST, and a tombstoned id never re-pushes its body
 					// (the server would resurrect a session the user deleted offline)
-					for (const id of this.pendingDeletes) {
-						this.pendingDeletes.delete(id);
-						if (!this.send({ type: "delete", id })) { this.pendingDeletes.add(id); break; }
+					// (neon S2) snapshot-then-clear: the old loop DELETED ids from pendingDeletes as
+					// they were sent, so the pushes' tombstone check below never fired and a queued
+					// push for a deleted session RESURRECTED it; and the unconditional clear() after
+					// a mid-flush break dropped every still-queued push. Snapshots fix both: push()
+					// self-requeues anything that fails to send (socket down by then).
+					const deletesSnapshot = [...this.pendingDeletes];
+					this.pendingDeletes.clear();
+					for (const id of deletesSnapshot) {
+						if (!this.send({ type: "delete", id })) { this.pendingDeletes.add(id); }
 					}
-					for (const id of this.pendingPushes) {
-						if (this.pendingDeletes.has(id)) continue;
+					const pushesSnapshot = [...this.pendingPushes];
+					this.pendingPushes.clear();
+					for (const id of pushesSnapshot) {
+						if (this.pendingDeletes.has(id)) continue; // tombstoned here — drop the stale body push
 						this.push(id);
 					}
-					this.pendingPushes.clear();
 				}
 			}, Math.random() * 400);
 		};
@@ -316,12 +323,14 @@ class SessionSync {
 			// latest and merge it when the window opens.
 			this.pendingMetaMerge = msg;
 			if (!this.metaMergeTimer) {
-				const wait = Math.max(0, META_MERGE_MIN_INTERVAL - (now - this.lastMetaMerge));
+				// (neon S2) a 0ms floor: `merging` can still be true when the raw wait hits 0 — the
+				// timer would fire, re-stash, and re-arm at 0ms in a tight loop until the merge ends
+				const wait = Math.max(250, META_MERGE_MIN_INTERVAL - (now - this.lastMetaMerge));
 				this.metaMergeTimer = setTimeout(() => {
 					this.metaMergeTimer = null;
 					const pending = this.pendingMetaMerge;
 					this.pendingMetaMerge = null;
-					if (pending) void this.mergeMeta(pending);
+					if (pending) void this.mergeMeta(pending).catch((err) => console.warn("[sync] trailing merge failed:", err));
 				}, wait);
 				(this.metaMergeTimer as any).unref?.();
 			}

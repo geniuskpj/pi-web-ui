@@ -250,7 +250,7 @@ export function verifyChunkText(text: string, fromSeq: number, toSeq: number): {
 	        // drops them — verify must reject what a read cannot return, or a chunk passes
 	        // verification yet yields 0 messages
 	        const parsed = JSON.parse(lines[i]);
-	        if (!parsed || typeof parsed !== "object") return { ok: false, lines: lines.length, reason: `line ${i} is not a message object` };
+	        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: false, lines: lines.length, reason: `line ${i} is not a message object` }; // (neon S2) arrays parse as objects but are not messages
 	    } catch { return { ok: false, lines: lines.length, reason: `line ${i} is not JSON` }; }
 	}
 	return { ok: true, lines: lines.length };
