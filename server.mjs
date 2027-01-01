@@ -183,6 +183,12 @@ function readJsonSafe(file) {
 	catch { return null; }
 }
 
+/** (thinking-budget fix 2026-12-31) strict-JSON parse for the env override — a typo must be
+ *  ignored wholesale, not half-applied. */
+function safeJsonParse(text) {
+	try { return JSON.parse(String(text || "")); } catch { return null; }
+}
+
 /** JSONC-LITE read for the files a USER hand-edits. `models.json` is documented as a
  *  user-authored file, so a trailing comma or a // comment must not take the whole
  *  provider catalog down (a real file in the wild had both).
@@ -2337,6 +2343,27 @@ function piDefaultModelId() {
 	return String(s.default_model || s.defaultModel || "");
 }
 
+/** (thinking-budget fix 2026-12-31) pi settings.json `thinkingBudgets` — the GLOBAL per-level
+ *  token budgets ({minimal,low,medium,high,xhigh?}) for token-budget providers. Read FRESH per
+ *  session (readJsonSafe is a tiny file read) so a settings edit applies without a restart.
+ *  PI_WEB_THINKING_BUDGETS (JSON) overrides the file; garbage in either is ignored wholesale
+ *  (pi-ai then falls back to its built-in DEFAULT_THINKING_BUDGETS). Per-model
+ *  samplingParamsByThinkingLevel (models.json) still wins per level — this is the fallback. */
+function piThinkingBudgets() {
+	const valid = (b) => {
+		if (!b || typeof b !== "object" || Array.isArray(b)) return null;
+		const out = {};
+		for (const [k, v] of Object.entries(b)) {
+			if (!Number.isFinite(Number(v)) || Number(v) <= 0) continue;
+			out[k] = Number(v);
+		}
+		return Object.keys(out).length ? out : null;
+	};
+	const fromEnv = valid(safeJsonParse(process.env.PI_WEB_THINKING_BUDGETS));
+	if (fromEnv) return fromEnv;
+	return valid(readJsonSafe("settings.json")?.thinkingBudgets);
+}
+
 /**
  * Turn an inbound prompt/steer `images` array into ImageContent parts the model can use: inline base64
  * passes straight through, a `{hash}` part is hydrated from the binary media store (base64 is built
@@ -2473,6 +2500,14 @@ const agentHub = new AgentHub({
 	// all), a user session gets the normal set plus the bound `subagent` tool (peer-tools.mjs).
 	getTools: (sessionId, meta) => peerIntegration.toolsForSession(sessionId, meta),
 	getRoles: (name) => peerIntegration.resolvePeerRole(name),
+	// (thinking-budget fix 2026-12-31) pi settings.json thinkingBudgets → agent.thinkingBudgets:
+	// the global fallback layer for token-budget providers. Per-model
+	// samplingParamsByThinkingLevel (models.json) wins per level; PI_WEB_THINKING_BUDGETS
+	// (JSON env) overrides the settings file. Without ANY of these, pi-ai's built-in
+	// DEFAULT_THINKING_BUDGETS apply — and models without a budget field in compat send NO
+	// cap at all, which is how an uncapped reasoning phase eats the whole max_tokens and the
+	// turn "stops without any notice".
+	getThinkingBudgets: () => piThinkingBudgets(),
 	// arena peers: the SAME spawnPeer/_runPeer path, with lib/arena-stream.mjs as the model backend
 	arena: arenaBridge,
 	// store READ accessor: forkSession self-hydrates cold sessions (hub restart,

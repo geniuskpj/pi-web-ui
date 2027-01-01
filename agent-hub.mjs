@@ -152,9 +152,18 @@ const serializeConversation = (messages) => {
 };
 
 export class AgentHub {
-	constructor({ modelsStore, getAuth, persist, broadcast, getTools, getSystemPrompt, defaultModelId, onRuntimeChange, loadMessages, summarize, backupMirror, versions, mediaDir, getRoles, peerLimits, arena, llmConcurrency, workspaceDir = null, peerToolsTemplate = null }) {
+	constructor({ modelsStore, getAuth, persist, broadcast, getTools, getSystemPrompt, defaultModelId, onRuntimeChange, loadMessages, summarize, backupMirror, versions, mediaDir, getRoles, peerLimits, arena, llmConcurrency, workspaceDir = null, peerToolsTemplate = null, getThinkingBudgets = null }) {
 		this.modelsStore = modelsStore;
 		this.getAuth = getAuth;
+		// (thinking-budget fix 2026-12-31) pi settings.json `thinkingBudgets` — the GLOBAL per-level
+		// token budgets for token-budget providers (openai-completions thinking_token_budget /
+		// chat-template thinking.budget $var). NEVER passed before: pi-ai fell back to its built-in
+		// DEFAULT_THINKING_BUDGETS, and for models WITHOUT a budget field in compat the request
+		// carried NO cap at all — an uncapped reasoning phase shares max_tokens with the answer and
+		// can consume the WHOLE response (finish_reason=length mid-thought) = the "thinking stopped
+		// without any notice" report. Per-model samplingParamsByThinkingLevel (models.json)
+		// overrides this per level; this accessor is the global fallback layer.
+		this.getThinkingBudgets = typeof getThinkingBudgets === "function" ? getThinkingBudgets : null;
 		this.persist = persist; // async (id, data, metadata) — worker store (atomic)
 		// optional store READ accessor (server.mjs wires storeOp("get")): lets
 		// forkSession self-hydrate a cold session (hub restart, no attach yet)
@@ -324,6 +333,7 @@ export class AgentHub {
 				: basePrompt;
 			const agent = new Agent({
 				streamFn: effectiveStreamFn, // pi-ai 1.4.0 requires it; arena passes its own
+				...(this.getThinkingBudgets ? { thinkingBudgets: this.getThinkingBudgets() } : {}),
 				initialState: {
 					model,
 					thinkingLevel: level,
@@ -684,6 +694,7 @@ export class AgentHub {
 
 	_makeAgent({ model, thinkingLevel = "high", systemPrompt, tools, messages, streamFn = null }) {
 		const agent = new Agent({
+			...(this.getThinkingBudgets ? { thinkingBudgets: this.getThinkingBudgets() } : {}),
 			// the backend travels with the session (review 2026-10-31): rebuilding a peer must not silently
 			// swap an arena bridge for the pi dispatcher. No explicit backend → per-call router
 			// (a force-kill rebuild of a session created before a model switch keeps round-tripping
