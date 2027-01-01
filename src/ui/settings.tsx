@@ -219,11 +219,17 @@ export function SettingsDialog({
 		await getAppStorage().providerKeys.delete(provider);
 		setKeys(await getAppStorage().providerKeys.list());
 		try {
-			await fetch("/api/pi/key-remove", {
+			const r = await fetch("/api/pi/key-remove", {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify({ provider }),
 			});
+			// (astra settings review B3): a server-side failure used to flash "removed" —
+			// the next config fetch would then re-enable the provider (flip-flop)
+			if (!r.ok) {
+				flash(`Removed in this browser, but the server kept the key (status ${r.status}) — try again when the server is up`);
+				return;
+			}
 		} catch { /* server offline — browser copy is gone either way */ }
 		await fetchAndApplyConfig(); // picker refreshes: provider moves to "hidden (no key)"
 		flash(`Key for "${provider}" removed`);
