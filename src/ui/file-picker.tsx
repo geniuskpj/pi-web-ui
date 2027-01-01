@@ -183,6 +183,9 @@ export function FilePickerDialog({
 		return () => document.removeEventListener("keydown", onKey);
 	}, [open, onClose]);
 
+	// (neon S1) the !open bump lives in a post-paint effect — an unmount while open must
+	// invalidate too, or a fetchPreview resolving after unmount can still call onPick
+	useEffect(() => () => { openGen.current += 1; }, []);
 	const load = async (target?: string | null, opts?: { fallbackRoot?: boolean }): Promise<Entry[]> => {
 		const gen = ++loadGen.current;
 		openGen.current += 1; // (B-02) a directory change invalidates any in-flight attach batch too
@@ -395,7 +398,7 @@ export function FilePickerDialog({
 		if (!sel || !selPath) return;
 		const myGen = openGen.current;
 		const p = await fetchPreview(selPath);
-		if (openGen.current !== myGen) return; // closed mid-attach (B-02)
+		if (openGen.current !== myGen) return; // closed mid-attach (B-02) — attachSel owns no busy/checked state
 		if (!p) return;
 		if (p.kind === "text" && (p.size || 0) > MAX_TEXT) {
 			setError(`text file too large to inline (>512KB): ${sel.name}`);
@@ -412,17 +415,20 @@ export function FilePickerDialog({
 		setBusy(`attaching ${checked.size}…`);
 		const list = entries.filter((e) => checked.has(path ? path + "/" + e.name : e.name));
 		let ok = 0;
+		// (neon S1) invalidate = ALSO clear busy/checked: on a mid-batch directory change the
+		// dialog STAYS OPEN, and an early bare `return` stranded it on "attaching N…" forever
+		const invalidate = () => { setBusy(""); setChecked(new Set()); };
 		for (const e of list) {
 			const key = path ? path + "/" + e.name : e.name;
 			const p = await fetchPreview(key);
-			if (openGen.current !== myGen) return; // dialog closed (or reopened) mid-batch — stop, touch nothing
+			if (openGen.current !== myGen) { invalidate(); return; } // closed (or reopened/naved) mid-batch
 			if (!p) continue;
 			if (p.kind === "text" && (p.size || 0) > MAX_TEXT) continue;
 			onPick({ path: key, name: e.name, kind: p.kind, content: p.content, base64: p.base64, mimeType: p.mimeType, size: p.size });
 			setAttached((prev) => new Set(prev).add(key));
 			ok++;
 		}
-		if (openGen.current !== myGen) return; // closed during the last await — leave the new dialog's state alone
+		if (openGen.current !== myGen) { invalidate(); return; } // closed during the last await
 		setChecked(new Set());
 		setBusy("");
 		if (ok) setError("");

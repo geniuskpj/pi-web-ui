@@ -26,7 +26,7 @@ import type {
 	UserMessage,
 } from "@earendil-works/pi-ai";
 import { Fragment } from "preact";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type StateUpdater } from "preact/hooks";
 // file-attachments is imported below; useMemo memoizes the display parse per message text
 import type { SystemNotificationMessage } from "../llm.js";
 import { getAppStorage } from "../storage.js";
@@ -860,10 +860,16 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 	const partials = useRef(new Map<string, string>());
 	// attachment state lives here so composer chips AND sent-message file chips
 	// can open the explorer at that file (user request)
-	const [textFiles, setTextFiles] = useState<Array<{ path: string; content: string }>>([]);
+	const [textFiles, setTextFilesState] = useState<Array<{ path: string; content: string }>>([]);
 	// `hash` = the bytes are on the server (the composer then sends a hash, not base64); `data` stays as
 	// the chip preview AND as the fallback when the upload did not go through
-	const [images, setImages] = useState<ComposerImage[]>([]);
+	const [images, setImagesState] = useState<ComposerImage[]>([]);
+	// (neon S1) SYNCHRONOUS chip-mutation counter: the failed-send restore gate in Editor must
+	// know whether chips changed after the send cleared them — without render lag. Wrapping the
+	// setters funnels EVERY mutation (add/remove/clear/restore) through one bump.
+	const chipsTouchedRef = useRef(0);
+	const setImages = (v: StateUpdater<ComposerImage[]>) => { chipsTouchedRef.current += 1; setImagesState(v); };
+	const setTextFiles = (v: StateUpdater<Array<{ path: string; content: string }>>) => { chipsTouchedRef.current += 1; setTextFilesState(v); };
 	// how many attachments are still encoding/uploading — send() waits for them (see addAttachment)
 	const pendingAttach = useRef(0);
 	// the composer reads the CURRENT images at send time: after waiting for an in-flight attach, the
@@ -1859,6 +1865,7 @@ export function ChatView({ agent, retryState, onCancelRetry }: { agent: Agent; r
 				images={images}
 				getImages={() => imagesRef.current}
 				getTextFiles={() => textFilesRef.current}
+				getChipsTouched={() => chipsTouchedRef.current}
 				pendingAttach={pendingAttach}
 				attachNote={attachNote}
 				onRemoveTextFile={removeTextFile}
@@ -1998,6 +2005,7 @@ export function Editor({
 	images,
 	getImages,
 	getTextFiles,
+	getChipsTouched,
 	pendingAttach,
 	attachNote,
 	pasteOffer,
@@ -2021,7 +2029,9 @@ export function Editor({
 	/** (cb303ba fix) the CURRENT text-file chips at send time — Editor is a SEPARATE
 	 *  component from ChatView, so textFilesRef is NOT in scope here; a stale render-closure
 	 *  prop would drop files attached during the attach-wait (the very bug A-01 fixed). */
-	getTextFiles?: () => Array<{ path: string; content: string }>;
+	getTextFiles: () => Array<{ path: string; content: string }>;
+	/** (neon S1) synchronous chip-mutation counter from ChatView — render-lag-immune. */
+	getChipsTouched?: () => number;
 	images: ComposerImage[];
 	/** The composer reads the CURRENT list at send time (an in-flight attach must not be dropped). */
 	getImages: () => ComposerImage[];
@@ -2048,6 +2058,11 @@ export function Editor({
 			return "";
 		}
 	});
+	// (neon S1): SYNCHRONOUS draft-touch tracking — valueRef/textFilesRef mirror at RENDER,
+	// so a fast failure between setValue("") and the next commit read STALE refs and the
+	// restore gate refused to give the draft back (permanent loss). These counters bump in
+	// the mutation handlers themselves (no render involved).
+	const draftTouchedRef = useRef(0);
 	// (astra chat3 review A-01): send() may await up to 15s on pendingAttach — the render
 	// closure's `value` goes stale the moment the user keeps typing. Mirror it for
 	// read-at-use time, like textFilesRef.
@@ -2318,15 +2333,23 @@ export function Editor({
 			// already typed new text or attached new files while the hub was deciding, restoring
 			// would clobber the new draft (or mix message A's file into message B). The text
 			// half of the old guard kept new typing but still replaced the chips wholesale.
-			const restoreFailedSend = () => {
-				if (valueRef.current.trim() || (getTextFiles ? getTextFiles() : textFiles).length || getImages().length) {
-					onNote("send failed — the composer changed since, so the failed draft was kept aside (text is still below)");
+			const restoreFailedSend = (reason?: string) => {
+				// (neon S1) render-lag-immune gate: SYNCHRONOUS counters instead of render-mirrored
+				// refs — a fast rejection between setValue("") and the next commit used to read the
+				// STALE pre-send text and permanently refuse the restore (draft lost)
+				const chipsUntouched = typeof getChipsTouched !== "function" || getChipsTouched() === chipsAtSendClear;
+				if (draftTouchedRef.current > 0 || !chipsUntouched) {
+					onNote(`send failed — composer changed since; failed draft not restored${reason ? ` (${reason})` : ""}`);
 					return;
 				}
 				setValue(restoreRaw);
 				onRestoreAttachments(restoreFiles, restoreImages);
 			};
 			onClearAttachments();
+			// (neon S1) baseline AFTER the clear: any keystroke or chip change from here until the
+			// restore decision is a NEW draft the gate must not clobber (refs update synchronously)
+			draftTouchedRef.current = 0;
+			const chipsAtSendClear = typeof getChipsTouched === "function" ? getChipsTouched() : -1;
 			// steering path awaits the hub's accept/reject: a rejected steer (depth 1
 			// lost a race with another device, hub timeout) must NOT destroy the text
 			const dispatch = steering && typeof (agent as any).steer === "function"
@@ -2341,15 +2364,14 @@ export function Editor({
 					// (2026-10-22 bug: prompts reappeared in the composer after 20s).
 					if (res && res.accepted === false && !res.timedOut && !res.lost) {
 						console.warn("[chat] send rejected:", res.reason);
-						onNote(res.reason || "not accepted");
-						restoreFailedSend(); // (A-02) gated — never clobber a composer the user already changed
+						restoreFailedSend(String(res.reason || "not accepted")); // (A-02)+(neon S1) one combined note, never clobber a changed composer
 					} else if (res && (res.timedOut || res.lost)) {
 						console.warn("[chat] send reply unresolved:", res.reason);
 					}
 				})
 				.catch((err: any) => {
 					console.error("[chat] send failed:", err);
-					restoreFailedSend(); // (A-02) gated (was: unconditional chip clobber, grok p7)
+					restoreFailedSend(); // (A-02) gated
 				});
 			// grok P2 review: hold the double-send guard until the run has ACTUALLY
 			// started (isStreaming flips asynchronously) — a fast Enter/Enter would
@@ -2398,9 +2420,10 @@ export function Editor({
 
 	const onKeyDown = (e: KeyboardEvent) => {
 		if (e.key !== "Enter") return;
-		// (astra chat3 review A-03): key auto-repeat fires Enter at ~30Hz — a held key must
-		// not machine-gun send() (the attach-wait barrier made concurrent sends more likely)
-		if (e.repeat) return;
+		// (astra chat3 review A-03, fixed per neon S1): key auto-repeat fires Enter at ~30Hz —
+		// a held key must not machine-gun send(), and the early return used to SKIP
+		// preventDefault, letting each repeat inject a newline into the composer
+		if (e.repeat) { e.preventDefault(); return; }
 		// IME-safe: never send while composing (checked FIRST — unchanged)
 		if (composing.current || (e as any).isComposing || e.keyCode === 229) return;
 		// Ctrl/Cmd+Enter always sends — universal override in every enterSends mode
@@ -2473,7 +2496,7 @@ export function Editor({
 					rows={1}
 					enterkeyhint={enterSends ? "send" : "enter"}
 					value={value}
-					onInput={(e) => setValue((e.target as HTMLTextAreaElement).value)}
+					onInput={(e) => { draftTouchedRef.current += 1; setValue((e.target as HTMLTextAreaElement).value); }}
 					onKeyDown={onKeyDown}
 					onPaste={onPaste}
 					onCompositionStart={() => (composing.current = true)}
